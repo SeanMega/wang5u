@@ -1,0 +1,56 @@
+{
+  "name": "wangwuyou",
+  "version": "0.1.0",
+  "private": true,
+  "overrides": {
+    "postcss": "8.5.10",
+    "sharp": "0.35.3"
+  },
+  "scripts": {
+    "dev": "next dev --hostname 0.0.0.0",
+    "build": "next build",
+    "start": "next start --hostname 0.0.0.0",
+    "lint": "eslint .",
+    "check": "npm run lint && npm test && npm run build",
+    "db:migrate": "node --env-file-if-exists=.env --import tsx scripts/migrate.ts",
+    "db:seed": "node --env-file-if-exists=.env --import tsx scripts/seed.ts",
+    "db:setup": "npm run db:migrate && npm run db:seed",
+    "db:backup": "node --env-file-if-exists=.env scripts/backup.mjs",
+    "db:scheduled-backup": "node --env-file-if-exists=.env scripts/scheduled-backup.mjs",
+    "db:restore": "node --env-file-if-exists=.env scripts/restore.mjs",
+    "db:verify-backup": "node --env-file-if-exists=.env scripts/restore.mjs --verify-only",
+    "ai:models": "node --env-file-if-exists=.env --import tsx scripts/list-minimax-models.ts",
+    "ai:worker": "node --env-file-if-exists=.env --import tsx scripts/ai-worker.ts",
+    "reminder:worker": "node --env-file-if-exists=.env --import tsx scripts/reminder-worker.ts",
+    "reminder:once": "node --env-file-if-exists=.env --import tsx scripts/reminder-worker.ts --once",
+    "feishu:bot": "node --env-file-if-exists=.env --import tsx scripts/feishu-bot.ts",
+    "docker:build": "sh scripts/docker-build.sh",
+    "docker:up": "sh scripts/docker-up.sh",
+    "docker:up:no-build": "docker compose up -d --remove-orphans --wait --wait-timeout 180",
+    "docker:down": "docker compose down",
+    "pwa:icons": "node scripts/generate-pwa-icons.mjs",
+    "floorplan:sync": "node scripts/sync-ha-floorplan.mjs",
+    "test": "node --import tsx --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.71.1",
+    "drizzle-orm": "^0.45.2",
+    "lucide-react": "^1.23.0",
+    "next": "^16.2.11",
+    "openai": "^6.48.0",
+    "postgres": "^3.4.9",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "sharp": "0.35.3",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.1",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^16.2.11",
+    "tsx": "^4.23.0",
+    "typescript": "^6.0.3"
+  }
+}

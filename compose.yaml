@@ -1,0 +1,139 @@
+name: wangwuyou
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-wangwuyou}
+      POSTGRES_USER: ${POSTGRES_USER:-wangwuyou}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wangwuyou} -d ${POSTGRES_DB:-wangwuyou}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - wangwuyou-db:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:55432:5432"
+
+  migrate:
+    build:
+      context: .
+      target: tools
+    image: wangwuyou-tools:local
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-wangwuyou}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-wangwuyou}
+    command: ["npm", "run", "db:setup"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    build:
+      context: .
+      target: runner
+    image: wangwuyou-app:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-wangwuyou}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-wangwuyou}
+      HOME_ASSISTANT_REMINDER_ENABLED: "false"
+    ports:
+      - "3100:3100"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:3100/api/health').then((response)=>{if(!response.ok)process.exit(1)}).catch(()=>process.exit(1))
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - ./data:/app/data
+
+  ai-worker:
+    image: wangwuyou-tools:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-wangwuyou}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-wangwuyou}
+      AI_WORKER_STATUS_PATH: data/ai-worker-status.json
+    command: ["npm", "run", "ai:worker"]
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const fs=require('node:fs');const p='/app/data/ai-worker-status.json';const s=JSON.parse(fs.readFileSync(p));if(!['running','degraded'].includes(s.state)||Date.now()-Date.parse(s.updatedAt)>120000)process.exit(1)"
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - ./data:/app/data
+
+  reminder-worker:
+    image: wangwuyou-tools:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-wangwuyou}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-wangwuyou}
+      HOME_ASSISTANT_REMINDER_ENABLED: "false"
+      HOME_ASSISTANT_REMINDER_STATUS_PATH: data/ha-reminder-worker-status.json
+      HOME_ASSISTANT_REMINDER_LEDGER_PATH: data/ha-reminder-ledger.json
+      HOME_ASSISTANT_REMINDER_LOCK_PATH: data/ha-reminder-delivery.lock
+    command: ["npm", "run", "reminder:worker"]
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const fs=require('node:fs');const p='/app/data/ha-reminder-worker-status.json';const s=JSON.parse(fs.readFileSync(p));if(!['running','disabled','not_configured','degraded'].includes(s.state)||Date.now()-Date.parse(s.updatedAt)>120000)process.exit(1)"
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - ./data:/app/data
+
+  feishu-bot:
+    image: wangwuyou-tools:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-wangwuyou}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-wangwuyou}
+      FEISHU_BOT_STATUS_PATH: data/feishu-bot-status.json
+    command: ["npm", "run", "feishu:bot"]
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const fs=require('node:fs');const p='/app/data/feishu-bot-status.json';const s=JSON.parse(fs.readFileSync(p));if(!['connected','not_configured','degraded','reconnecting'].includes(s.state)||Date.now()-Date.parse(s.updatedAt)>120000)process.exit(1)"
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - ./data:/app/data
+
+volumes:
+  wangwuyou-db:

@@ -1,0 +1,10 @@
+node_modules/
+.next/
+.env
+.env.local
+data/
+uploads/
+backups/
+npm-debug.log*
+.DS_Store
+*.tsbuildinfo
