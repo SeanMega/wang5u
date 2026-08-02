@@ -41,9 +41,23 @@ export const resourceBatchSnapshotSchema = z.object({
   label: z.string().nullable(),
   quantity: z.number().int().min(0),
   unit: z.string(),
+  // Defaults keep events written before food-photo metadata was introduced
+  // parseable. New snapshots always emit these fields explicitly.
+  producedAt: nullableBatchDateSchema.default(null),
+  shelfLifeValue: z.number().int().min(1).max(10_000).nullable().default(null),
+  shelfLifeUnit: z.enum(["day", "month", "year"]).nullable().default(null),
+  openedShelfLifeDays: z.number().int().min(1).max(10_000).nullable().default(null),
   expiresAt: nullableBatchDateSchema,
   acquiredAt: nullableBatchDateSchema,
   openedAt: nullableBatchDateSchema,
+  storageCondition: z.string().max(500).nullable().default(null),
+  rawDateText: z.string().max(2_000).nullable().default(null),
+  dateSource: z.enum([
+    "explicit_expiry",
+    "produced_plus_shelf_life",
+    "ambiguous",
+    "none",
+  ]).nullable().default(null),
   source: z.string(),
   archivedAt: nullableBatchDateSchema,
 }).strict();
@@ -171,9 +185,16 @@ export function snapshotBatch(batch: ResourceBatchRow) {
     label: batch.label,
     quantity: batch.quantity,
     unit: batch.unit,
+    producedAt: batch.producedAt?.toISOString() ?? null,
+    shelfLifeValue: batch.shelfLifeValue ?? null,
+    shelfLifeUnit: (batch.shelfLifeUnit ?? null) as ResourceBatchSnapshot["shelfLifeUnit"],
+    openedShelfLifeDays: batch.openedShelfLifeDays ?? null,
     expiresAt: batch.expiresAt?.toISOString() ?? null,
     acquiredAt: batch.acquiredAt?.toISOString() ?? null,
     openedAt: batch.openedAt?.toISOString() ?? null,
+    storageCondition: batch.storageCondition ?? null,
+    rawDateText: batch.rawDateText ?? null,
+    dateSource: (batch.dateSource ?? null) as ResourceBatchSnapshot["dateSource"],
     source: batch.source,
     archivedAt: batch.archivedAt?.toISOString() ?? null,
   };
@@ -203,9 +224,16 @@ function batchValuesFromSnapshot(snapshot: ResourceBatchSnapshot) {
     label: snapshot.label,
     quantity: snapshot.quantity,
     unit: snapshot.unit,
+    producedAt: dateFromSnapshot(snapshot.producedAt),
+    shelfLifeValue: snapshot.shelfLifeValue,
+    shelfLifeUnit: snapshot.shelfLifeUnit,
+    openedShelfLifeDays: snapshot.openedShelfLifeDays,
     expiresAt: dateFromSnapshot(snapshot.expiresAt),
     acquiredAt: dateFromSnapshot(snapshot.acquiredAt),
     openedAt: dateFromSnapshot(snapshot.openedAt),
+    storageCondition: snapshot.storageCondition,
+    rawDateText: snapshot.rawDateText,
+    dateSource: snapshot.dateSource,
     source: snapshot.source,
     archivedAt: dateFromSnapshot(snapshot.archivedAt),
   };
@@ -326,9 +354,40 @@ function assertUnit(resource: ResourceRow, requestedUnit?: string | null) {
   }
 }
 
-function assertBatchDates(acquiredAt?: Date | null, openedAt?: Date | null) {
+function assertBatchDates(
+  producedAt?: Date | null,
+  expiresAt?: Date | null,
+  acquiredAt?: Date | null,
+  openedAt?: Date | null,
+) {
+  if (producedAt && expiresAt && expiresAt.getTime() < producedAt.getTime()) {
+    throw new InventoryBatchError("到期时间不能早于生产时间", 422);
+  }
+  if (producedAt && acquiredAt && acquiredAt.getTime() < producedAt.getTime()) {
+    throw new InventoryBatchError("购入时间不能早于生产时间", 422);
+  }
+  if (producedAt && openedAt && openedAt.getTime() < producedAt.getTime()) {
+    throw new InventoryBatchError("开封时间不能早于生产时间", 422);
+  }
   if (acquiredAt && openedAt && openedAt.getTime() < acquiredAt.getTime()) {
     throw new InventoryBatchError("开封时间不能早于购入时间", 422);
+  }
+}
+
+function assertShelfLife(
+  shelfLifeValue?: number | null,
+  shelfLifeUnit?: string | null,
+) {
+  if ((shelfLifeValue === null || shelfLifeValue === undefined) !== (shelfLifeUnit === null || shelfLifeUnit === undefined)) {
+    throw new InventoryBatchError("保质期数值与单位必须同时填写或同时清除", 422);
+  }
+  if (shelfLifeValue !== null && shelfLifeValue !== undefined && (
+    !Number.isInteger(shelfLifeValue) || shelfLifeValue < 1 || shelfLifeValue > 10_000
+  )) {
+    throw new InventoryBatchError("保质期数值必须是 1 到 10000 的整数", 422);
+  }
+  if (shelfLifeUnit !== null && shelfLifeUnit !== undefined && !["day", "month", "year"].includes(shelfLifeUnit)) {
+    throw new InventoryBatchError("保质期单位仅支持日、月或年", 422);
   }
 }
 
@@ -336,9 +395,16 @@ export type ReceiveBatchInput = {
   quantity: number;
   unit?: string | null;
   label?: string | null;
+  producedAt?: Date | null;
+  shelfLifeValue?: number | null;
+  shelfLifeUnit?: "day" | "month" | "year" | null;
+  openedShelfLifeDays?: number | null;
   expiresAt?: Date | null;
   acquiredAt?: Date | null;
   openedAt?: Date | null;
+  storageCondition?: string | null;
+  rawDateText?: string | null;
+  dateSource?: "explicit_expiry" | "produced_plus_shelf_life" | "ambiguous" | "none" | null;
   replaceUnbatchedQuantity?: boolean;
 };
 
@@ -352,7 +418,8 @@ export async function receiveInventoryBatch(
     throw new InventoryBatchError("入库数量必须是大于 0 的整数", 422);
   }
   assertUnit(lockedResource, input.unit);
-  assertBatchDates(input.acquiredAt, input.openedAt);
+  assertShelfLife(input.shelfLifeValue, input.shelfLifeUnit);
+  assertBatchDates(input.producedAt, input.expiresAt, input.acquiredAt, input.openedAt);
 
   const beforeAllBatches = await lockAllResourceBatches(tx, lockedResource.id);
   const beforeBatches = beforeAllBatches.filter((batch) => batch.archivedAt === null);
@@ -376,9 +443,16 @@ export async function receiveInventoryBatch(
     label: input.label ?? null,
     quantity: input.quantity,
     unit: lockedResource.unit,
+    producedAt: input.producedAt ?? null,
+    shelfLifeValue: input.shelfLifeValue ?? null,
+    shelfLifeUnit: input.shelfLifeUnit ?? null,
+    openedShelfLifeDays: input.openedShelfLifeDays ?? null,
     expiresAt: input.expiresAt ?? null,
     acquiredAt: input.acquiredAt ?? null,
     openedAt: input.openedAt ?? null,
+    storageCondition: input.storageCondition ?? null,
+    rawDateText: input.rawDateText ?? null,
+    dateSource: input.dateSource ?? null,
     source,
   }).returning();
   const afterBatches = [...beforeBatches, ...(initialBatch ? [initialBatch] : []), batch];
@@ -526,16 +600,36 @@ export async function updateInventoryBatch(
   tx: InventoryTransaction,
   lockedResource: ResourceRow,
   batchId: string,
-  input: Partial<Pick<ResourceBatchRow, "quantity" | "unit" | "label" | "expiresAt" | "acquiredAt" | "openedAt">>,
+  input: Partial<Pick<
+    ResourceBatchRow,
+    | "quantity"
+    | "unit"
+    | "label"
+    | "producedAt"
+    | "shelfLifeValue"
+    | "shelfLifeUnit"
+    | "openedShelfLifeDays"
+    | "expiresAt"
+    | "acquiredAt"
+    | "openedAt"
+    | "storageCondition"
+    | "rawDateText"
+    | "dateSource"
+  >>,
 ) {
   const beforeAllBatches = await lockAllResourceBatches(tx, lockedResource.id);
   const batches = beforeAllBatches.filter((batch) => batch.archivedAt === null);
   const current = batches.find((batch) => batch.id === batchId);
   if (!current) throw new InventoryBatchError("批次不存在或已归档", 404);
   assertUnit(lockedResource, input.unit);
+  const producedAt = input.producedAt === undefined ? current.producedAt : input.producedAt;
+  const expiresAt = input.expiresAt === undefined ? current.expiresAt : input.expiresAt;
   const acquiredAt = input.acquiredAt === undefined ? current.acquiredAt : input.acquiredAt;
   const openedAt = input.openedAt === undefined ? current.openedAt : input.openedAt;
-  assertBatchDates(acquiredAt, openedAt);
+  const shelfLifeValue = input.shelfLifeValue === undefined ? current.shelfLifeValue : input.shelfLifeValue;
+  const shelfLifeUnit = input.shelfLifeUnit === undefined ? current.shelfLifeUnit : input.shelfLifeUnit;
+  assertShelfLife(shelfLifeValue, shelfLifeUnit);
+  assertBatchDates(producedAt, expiresAt, acquiredAt, openedAt);
   const [batch] = await tx.update(resourceBatches).set({
     ...input,
     unit: lockedResource.unit,

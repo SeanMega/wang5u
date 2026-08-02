@@ -6,6 +6,7 @@ import { PHASE_ZERO_HOUSEHOLD_ID } from "@/lib/household";
 import { isMiniMaxConfigured } from "@/lib/minimax";
 import { countActiveAiJobs } from "@/lib/ai-jobs";
 import { getHouseholdNotificationStatus } from "@/lib/notifications";
+import { spaceTreeLevel } from "@/lib/space-hierarchy";
 
 export async function GET() {
   try {
@@ -97,7 +98,12 @@ export async function GET() {
           { key: "2f", label: "楼上 · 2F", imageUrl: "/floorplan/upstairs-all-lights.webp" },
         ],
         markers: allSpaceRows
-          .filter((space) => space.floorKey && space.mapX !== null && space.mapY !== null)
+          .filter((space) => (
+            spaceTreeLevel(space, allSpaceRows) === "furniture"
+            && space.floorKey
+            && space.mapX !== null
+            && space.mapY !== null
+          ))
           .map((space) => ({
             id: space.id,
             parentId: space.parentId,

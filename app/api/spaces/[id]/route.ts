@@ -70,6 +70,7 @@ export async function PATCH(request: Request, context: Context) {
 
       const nextPath = makeSpacePath(nextName, parent?.pathLabel);
       const now = new Date();
+      const parentChanged = nextParentId !== current.parentId;
       const [space] = await tx.update(spaces).set({
         name: nextName,
         kind: parsed.data.kind ?? current.kind,
@@ -78,6 +79,8 @@ export async function PATCH(request: Request, context: Context) {
         floorKey: parsed.data.floorKey === undefined ? current.floorKey : parsed.data.floorKey,
         mapX: parsed.data.mapX === undefined ? current.mapX : parsed.data.mapX,
         mapY: parsed.data.mapY === undefined ? current.mapY : parsed.data.mapY,
+        layoutOrder: parentChanged ? null : current.layoutOrder,
+        layoutSpan: parentChanged ? null : current.layoutSpan,
         updatedAt: now,
       }).where(eq(spaces.id, current.id)).returning();
       for (const update of descendantPathUpdates(allSpaces, current.id, nextPath)) {

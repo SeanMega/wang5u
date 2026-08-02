@@ -1,8 +1,10 @@
 /* global self, caches, fetch, URL */
 
-const CACHE_VERSION = "wangwuyou-shell-v1";
+const CACHE_VERSION = "wangwuyou-shell-v2";
 const OFFLINE_ASSETS = [
   "/offline.html",
+  "/favicon.ico",
+  "/icons/logo-mark-128.png",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/icon-maskable-512.png",
@@ -35,7 +37,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (!url.pathname.startsWith("/_next/static/") && !url.pathname.startsWith("/icons/")) return;
+  if (!url.pathname.startsWith("/_next/static/") && !url.pathname.startsWith("/icons/") && url.pathname !== "/favicon.ico") return;
 
   event.respondWith(
     caches.match(request).then((cached) => {

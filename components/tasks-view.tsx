@@ -2,12 +2,15 @@
 
 import {
   AlertTriangle,
+  Archive,
   Bot,
-  Check,
+  CheckCircle2,
   Clock3,
   Inbox,
   LoaderCircle,
+  MapPin,
   PackageMinus,
+  Pencil,
   ShieldCheck,
   Sparkles,
   RotateCcw,
@@ -16,6 +19,8 @@ import {
 import Image from "next/image";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppDialog } from "@/components/app-dialog";
+import { RecommendationActionDialog } from "@/components/recommendation-action-dialog";
+import { ResourceEditorDialog } from "@/components/resource-editor-dialog";
 import type {
   ConfirmationTask,
   InsightsData,
@@ -23,6 +28,10 @@ import type {
   ResourceItem,
   SpaceSummary,
 } from "@/components/app-types";
+import {
+  resolveObservationStorageLocation,
+  storageCellSpaces,
+} from "@/lib/observation-location";
 
 type TasksViewProps = {
   spaces: SpaceSummary[];
@@ -30,37 +39,65 @@ type TasksViewProps = {
 };
 
 type TaskDraft = {
+  action: Exclude<ParsedObservation["action"], "unknown">;
   resourceId: string;
   resourceName: string;
+  brand: string;
+  sizeLabel: string;
   quantity: string;
   quantityDelta: string;
   unit: string;
   targetSpaceId: string;
+  producedAt: string;
+  shelfLifeValue: string;
+  shelfLifeUnit: "" | "day" | "month" | "year";
   expiresAt: string;
   acquiredAt: string;
   openedAt: string;
+  storageCondition: string;
+  openedShelfLifeDays: string;
+  rawDateText: string;
+  dateSource: "" | "explicit_expiry" | "produced_plus_shelf_life" | "ambiguous" | "none";
   batchLabel: string;
 };
 
 type DirtyFields = {
+  brand: boolean;
+  sizeLabel: boolean;
   quantity: boolean;
   quantityDelta: boolean;
   unit: boolean;
   targetSpaceId: boolean;
+  producedAt: boolean;
+  shelfLifeValue: boolean;
+  shelfLifeUnit: boolean;
   expiresAt: boolean;
   acquiredAt: boolean;
   openedAt: boolean;
+  storageCondition: boolean;
+  openedShelfLifeDays: boolean;
+  rawDateText: boolean;
+  dateSource: boolean;
   batchLabel: boolean;
 };
 
 const CLEAN_FIELDS: DirtyFields = {
+  brand: false,
+  sizeLabel: false,
   quantity: false,
   quantityDelta: false,
   unit: false,
   targetSpaceId: false,
+  producedAt: false,
+  shelfLifeValue: false,
+  shelfLifeUnit: false,
   expiresAt: false,
   acquiredAt: false,
   openedAt: false,
+  storageCondition: false,
+  openedShelfLifeDays: false,
+  rawDateText: false,
+  dateSource: false,
   batchLabel: false,
 };
 
@@ -111,20 +148,66 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
   return payload;
 }
 
+const SHANGHAI_TIME_ZONE = "Asia/Shanghai";
+const shanghaiCalendarDateFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: SHANGHAI_TIME_ZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
 function formatDate(value: string) {
-  return new Intl.DateTimeFormat("zh-CN", { month: "short", day: "numeric" }).format(new Date(value));
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: SHANGHAI_TIME_ZONE,
+    month: "short",
+    day: "numeric",
+  }).format(new Date(value));
+}
+
+function formatShanghaiCalendarDate(value: string | null | undefined) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const parts = shanghaiCalendarDateFormatter.formatToParts(date);
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+  return year && month && day ? `${year}-${month}-${day}` : "";
+}
+
+function datePayload(value: string) {
+  return value ? new Date(`${value}T12:00:00+08:00`).toISOString() : null;
+}
+
+function imageAssetIdsFor(observation: ParsedObservation | null) {
+  if (!observation) return [];
+  return [...new Set([
+    ...(observation.mediaAssetIds ?? []),
+    ...(observation.mediaAssetId ? [observation.mediaAssetId] : []),
+  ])];
+}
+
+function isImageObservation(observation: ParsedObservation | null) {
+  return imageAssetIdsFor(observation).length > 0;
+}
+
+function shelfLifeLabel(value: number | null | undefined, unit: ParsedObservation["shelfLifeUnit"]) {
+  if (value == null || !unit) return "未识别";
+  if (unit === "day") return `${value} 天`;
+  if (unit === "month") return `${value} 个月`;
+  return `${value} 年`;
+}
+
+function ambiguityMessagesFor(observation: ParsedObservation | null) {
+  const messages = observation?.ambiguities?.filter(Boolean) ?? [];
+  if (observation?.dateSource === "ambiguous" && messages.length === 0) {
+    return ["包装日期的含义不明确"];
+  }
+  return messages;
 }
 
 function observationFor(task: ConfirmationTask): ParsedObservation | null {
   return task.observation?.extractedData ?? null;
-}
-
-function uniquelyMatchingSpace(spaces: SpaceSummary[], target: string | null | undefined) {
-  if (!target) return undefined;
-  const pathMatches = spaces.filter((space) => space.pathLabel === target);
-  if (pathMatches.length === 1) return pathMatches[0];
-  const nameMatches = spaces.filter((space) => space.name === target);
-  return nameMatches.length === 1 ? nameMatches[0] : undefined;
 }
 
 function uniquelyMatchingResource(resources: ResourceItem[], name: string | null | undefined) {
@@ -133,25 +216,50 @@ function uniquelyMatchingResource(resources: ResourceItem[], name: string | null
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+function declutterActionLabel(recommendation: InsightsData["declutter"][number]["recommendation"]) {
+  if (recommendation === "sell") return "出售";
+  if (recommendation === "recycle") return "回收";
+  return "赠送";
+}
+
+function declutterArchiveLabel(recommendation: InsightsData["declutter"][number]["recommendation"]) {
+  if (recommendation === "sell") return "已出售并归档";
+  if (recommendation === "recycle") return "已回收并归档";
+  return "已赠出并归档";
+}
+
 export function TasksView({ spaces, onChanged }: TasksViewProps) {
   const [tasks, setTasks] = useState<ConfirmationTask[]>([]);
   const [aiJobs, setAiJobs] = useState<AiJobListItem[]>([]);
   const [insights, setInsights] = useState<InsightsData | null>(null);
   const [availableSpaces, setAvailableSpaces] = useState<SpaceSummary[]>(spaces);
   const [availableResources, setAvailableResources] = useState<ResourceItem[]>([]);
+  const [taskSpaceSelections, setTaskSpaceSelections] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState<string | null>(null);
   const [selectedTask, setSelectedTask] = useState<ConfirmationTask | null>(null);
+  const [selectedStorageSuggestion, setSelectedStorageSuggestion] = useState<InsightsData["storageSuggestions"][number] | null>(null);
+  const [selectedDeclutterSuggestion, setSelectedDeclutterSuggestion] = useState<InsightsData["declutter"][number] | null>(null);
   const [draft, setDraft] = useState<TaskDraft>({
+    action: "create",
     resourceId: "",
     resourceName: "",
+    brand: "",
+    sizeLabel: "",
     quantity: "",
     quantityDelta: "",
     unit: "",
     targetSpaceId: "",
+    producedAt: "",
+    shelfLifeValue: "",
+    shelfLifeUnit: "",
     expiresAt: "",
     acquiredAt: "",
     openedAt: "",
+    storageCondition: "",
+    openedShelfLifeDays: "",
+    rawDateText: "",
+    dateSource: "",
     batchLabel: "",
   });
   const [dirtyFields, setDirtyFields] = useState<DirtyFields>(CLEAN_FIELDS);
@@ -163,8 +271,8 @@ export function TasksView({ spaces, onChanged }: TasksViewProps) {
   const [haLoading, setHaLoading] = useState(false);
   const notificationsRead = useRef(false);
 
-  const load = useCallback(async (preserveMessage = false) => {
-    setLoading(true);
+  const load = useCallback(async (preserveMessage = false, silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [taskPayload, insightPayload, spacePayload, resourcePayload, aiJobPayload] = await Promise.all([
         api<{ tasks: ConfirmationTask[] }>("/api/tasks?status=open"),
@@ -182,7 +290,7 @@ export function TasksView({ spaces, onChanged }: TasksViewProps) {
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "暂时无法读取任务");
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
@@ -195,10 +303,30 @@ export function TasksView({ spaces, onChanged }: TasksViewProps) {
     if (!insights) return 0;
     return insights.expiry.expired.length + insights.expiry.within7Days.length + insights.expiry.within30Days.length + insights.lowStock.length;
   }, [insights]);
+  const storageSpaces = useMemo(() => storageCellSpaces(availableSpaces), [availableSpaces]);
+  const storageSpaceIds = useMemo(() => new Set(storageSpaces.map((space) => space.id)), [storageSpaces]);
   const failedAiJobs = aiJobs.filter((job) => job.status === "blocked" || job.status === "failed");
   const aiProcessing = aiJobs.filter((job) => ["pending", "processing", "retry_wait"].includes(job.status)).length;
+  const imageProcessing = aiJobs.filter((job) => (
+    job.kind === "image_inventory" && ["pending", "processing", "retry_wait"].includes(job.status)
+  )).length;
   const recommendationCount = (insights?.declutter.length ?? 0) + (insights?.storageSuggestions.length ?? 0);
   const totalActionCount = tasks.length + attentionCount + failedAiJobs.length + recommendationCount;
+  const selectedObservation = selectedTask ? observationFor(selectedTask) : null;
+  const selectedTaskIsImage = isImageObservation(selectedObservation);
+  const selectedTaskAmbiguities = ambiguityMessagesFor(selectedObservation);
+  const selectedTaskHasFoodFields = selectedTaskIsImage && (
+    draft.action === "create" || draft.action === "add_quantity"
+  );
+  const selectedDeclutterResource = selectedDeclutterSuggestion
+    ? availableResources.find((resource) => resource.id === selectedDeclutterSuggestion.id) ?? null
+    : null;
+
+  useEffect(() => {
+    if (aiProcessing === 0) return;
+    const timer = window.setInterval(() => void load(true, true), 2_000);
+    return () => window.clearInterval(timer);
+  }, [aiProcessing, load]);
 
   useEffect(() => {
     if (!insights || notificationsRead.current) return;
@@ -233,97 +361,220 @@ export function TasksView({ spaces, onChanged }: TasksViewProps) {
     }
   }
 
-  function editTask(task: ConfirmationTask) {
+  async function refreshRecommendations() {
+    await Promise.all([load(true), onChanged()]);
+  }
+
+  function taskStorageSelection(task: ConfirmationTask) {
+    if (Object.prototype.hasOwnProperty.call(taskSpaceSelections, task.id)) {
+      return taskSpaceSelections[task.id];
+    }
     const extracted = observationFor(task);
-    const matchedSpace = extracted?.targetSpaceId
-      ? availableSpaces.find((space) => space.id === extracted.targetSpaceId)
-      : uniquelyMatchingSpace(availableSpaces, extracted?.targetSpaceName);
+    if (extracted?.targetSpaceId && storageSpaceIds.has(extracted.targetSpaceId)) {
+      return extracted.targetSpaceId;
+    }
+    const resolved = resolveObservationStorageLocation(
+      task.observation?.rawText ?? "",
+      extracted?.targetSpaceName ?? null,
+      availableSpaces,
+    );
+    return resolved?.spaceId && storageSpaceIds.has(resolved.spaceId) ? resolved.spaceId : "";
+  }
+
+  function draftForTask(task: ConfirmationTask, targetSpaceId = taskStorageSelection(task)): TaskDraft {
+    const extracted = observationFor(task);
+    const imageTask = isImageObservation(extracted);
     const matchedResource = extracted?.resourceId
       ? availableResources.find((resource) => resource.id === extracted.resourceId)
       : uniquelyMatchingResource(availableResources, extracted?.resourceName);
-    setDraft({
+    const action = extracted?.action === "unknown" || !extracted?.action ? "create" : extracted.action;
+    return {
+      action,
       resourceId: matchedResource?.id ?? "",
       resourceName: extracted?.resourceName ?? "",
+      brand: extracted?.brand ?? "",
+      sizeLabel: extracted?.sizeLabel ?? "",
       quantity: extracted?.quantity == null
-        ? (extracted?.action === "adjust_quantity" && matchedResource ? String(matchedResource.quantity) : "")
+        ? (extracted?.action === "adjust_quantity" && matchedResource
+            ? String(matchedResource.quantity)
+            : (imageTask && action === "create" ? "1" : ""))
         : String(extracted.quantity),
-      unit: extracted?.unit ?? (extracted?.action === "adjust_quantity" ? matchedResource?.unit ?? "" : extracted?.action === "create" ? "件" : ""),
-      targetSpaceId: matchedSpace?.id ?? "",
-      expiresAt: extracted?.expiresAt?.slice(0, 10)
-        ?? (extracted?.action === "set_expiry" ? matchedResource?.expiresAt?.slice(0, 10) ?? "" : ""),
-      quantityDelta: extracted?.quantityDelta == null ? "" : String(extracted.quantityDelta),
-      acquiredAt: extracted?.acquiredAt?.slice(0, 10) ?? "",
-      openedAt: extracted?.openedAt?.slice(0, 10) ?? "",
+      unit: extracted?.unit ?? (
+        extracted?.action === "adjust_quantity" || (imageTask && action === "add_quantity")
+          ? matchedResource?.unit ?? "件"
+          : action === "create" ? "件" : ""
+      ),
+      targetSpaceId: action === "create" || action === "move" ? targetSpaceId : "",
+      producedAt: formatShanghaiCalendarDate(extracted?.producedAt),
+      shelfLifeValue: extracted?.shelfLifeValue == null ? "" : String(extracted.shelfLifeValue),
+      shelfLifeUnit: extracted?.shelfLifeUnit ?? "",
+      expiresAt: formatShanghaiCalendarDate(extracted?.expiresAt)
+        || (extracted?.action === "set_expiry" ? formatShanghaiCalendarDate(matchedResource?.expiresAt) : ""),
+      quantityDelta: extracted?.quantityDelta == null
+        ? (imageTask && action === "add_quantity" ? String(extracted?.quantity ?? 1) : "")
+        : String(extracted.quantityDelta),
+      acquiredAt: formatShanghaiCalendarDate(extracted?.acquiredAt),
+      openedAt: formatShanghaiCalendarDate(extracted?.openedAt),
+      storageCondition: extracted?.storageCondition ?? "",
+      openedShelfLifeDays: extracted?.openedShelfLifeDays == null ? "" : String(extracted.openedShelfLifeDays),
+      rawDateText: extracted?.rawDateText ?? "",
+      dateSource: extracted?.dateSource ?? "",
       batchLabel: extracted?.batchLabel ?? "",
-    });
+    };
+  }
+
+  function validateTaskDraft(value: TaskDraft) {
+    if (value.action === "create" && !value.resourceId && !value.resourceName.trim()) {
+      return "请补充要记录的物品名称";
+    }
+    if (value.action !== "create" && !value.resourceId) {
+      return "请选择这次变化对应的现有物品";
+    }
+    if ((value.action === "create" || value.action === "move") && !value.targetSpaceId) {
+      return "请选择物品实际存放的储物格";
+    }
+    if (
+      (value.action === "create" || value.action === "move")
+      && !storageSpaceIds.has(value.targetSpaceId)
+    ) {
+      return "所选存放地点已不可用，请重新选择";
+    }
+    if (
+      (value.action === "add_quantity" || value.action === "consume_quantity")
+      && (!Number.isInteger(Number(value.quantityDelta)) || Number(value.quantityDelta) <= 0)
+    ) {
+      return "本次增加或消耗数量必须是大于 0 的整数";
+    }
+    if (value.acquiredAt && value.openedAt && value.openedAt < value.acquiredAt) {
+      return "开封日不能早于购入日";
+    }
+    const hasShelfLifeValue = value.shelfLifeValue.trim() !== "";
+    const hasShelfLifeUnit = value.shelfLifeUnit !== "";
+    if (hasShelfLifeValue !== hasShelfLifeUnit) {
+      return "保质期数值和单位需要同时填写或同时留空";
+    }
+    if (
+      hasShelfLifeValue
+      && (!Number.isInteger(Number(value.shelfLifeValue)) || Number(value.shelfLifeValue) <= 0)
+    ) {
+      return "保质期必须是大于 0 的整数";
+    }
+    if (
+      value.openedShelfLifeDays
+      && (!Number.isInteger(Number(value.openedShelfLifeDays)) || Number(value.openedShelfLifeDays) <= 0)
+    ) {
+      return "开封后保质天数必须是大于 0 的整数";
+    }
+    if (value.producedAt && value.expiresAt && value.expiresAt < value.producedAt) {
+      return "到期日不能早于生产日";
+    }
+    return null;
+  }
+
+  function editsForTask(task: ConfirmationTask, value: TaskDraft, changed: DirtyFields) {
+    const extracted = observationFor(task);
+    const imageTask = isImageObservation(extracted);
+    const photoFoodAction = imageTask && (value.action === "create" || value.action === "add_quantity");
+    const edits: Record<string, unknown> = { action: value.action };
+    if (value.resourceId) edits.resourceId = value.resourceId;
+    if (value.action === "create") {
+      edits.resourceName = value.resourceName.trim() || undefined;
+      if (imageTask) {
+        const preservesExisting = Boolean(value.resourceId);
+        if (!preservesExisting || extracted?.brand != null || changed.brand) {
+          edits.brand = value.brand.trim() || null;
+        }
+        if (!preservesExisting || extracted?.sizeLabel != null || changed.sizeLabel) {
+          edits.sizeLabel = value.sizeLabel.trim() || null;
+        }
+      }
+    }
+    if (value.action === "create" || value.action === "adjust_quantity") {
+      const preservesExisting = value.action === "create" && Boolean(value.resourceId);
+      if (!preservesExisting || extracted?.quantity != null || changed.quantity) {
+        edits.quantity = value.quantity === "" ? undefined : Number(value.quantity);
+      }
+      if (!preservesExisting || extracted?.unit != null || changed.unit) {
+        edits.unit = value.unit.trim() || undefined;
+      }
+    }
+    if (value.action === "add_quantity" || value.action === "consume_quantity") {
+      edits.quantityDelta = value.quantityDelta === "" ? undefined : Number(value.quantityDelta);
+      edits.unit = value.unit.trim() || undefined;
+    }
+    if (value.action === "create" || value.action === "move") {
+      // Location is required for these actions. Never turn an unselected
+      // control into an explicit null that silently discards an inferred place.
+      edits.targetSpaceId = value.targetSpaceId;
+    }
+    if (value.action === "create" || value.action === "set_expiry") {
+      const preservesExisting = value.action === "create" && Boolean(value.resourceId);
+      if (!preservesExisting || extracted?.expiresAt || changed.expiresAt) {
+        edits.expiresAt = datePayload(value.expiresAt);
+      }
+    }
+    if (value.action === "add_quantity") {
+      edits.expiresAt = datePayload(value.expiresAt);
+      edits.acquiredAt = datePayload(value.acquiredAt);
+      edits.openedAt = datePayload(value.openedAt);
+      edits.batchLabel = value.batchLabel.trim() || null;
+    }
+    if (photoFoodAction) {
+      edits.producedAt = datePayload(value.producedAt);
+      edits.shelfLifeValue = value.shelfLifeValue === "" ? null : Number(value.shelfLifeValue);
+      edits.shelfLifeUnit = value.shelfLifeUnit || null;
+      edits.storageCondition = value.storageCondition.trim() || null;
+      edits.openedShelfLifeDays = value.openedShelfLifeDays === ""
+        ? null
+        : Number(value.openedShelfLifeDays);
+      edits.rawDateText = value.rawDateText.trim() || null;
+      edits.dateSource = value.dateSource || null;
+      edits.batchLabel = value.batchLabel.trim() || null;
+      if (value.action === "create") {
+        edits.acquiredAt = datePayload(value.acquiredAt);
+        edits.openedAt = datePayload(value.openedAt);
+      }
+    }
+    return edits;
+  }
+
+  function editTask(task: ConfirmationTask) {
+    setDraft(draftForTask(task));
     setDirtyFields(CLEAN_FIELDS);
     setSelectedTask(task);
   }
 
-  async function resolveTask(action: "accept" | "reject", event?: FormEvent) {
-    event?.preventDefault();
-    if (!selectedTask || submitting) return;
-    const extracted = observationFor(selectedTask);
-    if (action === "accept" && extracted?.action !== "create" && !draft.resourceId) {
-      setMessage("请选择这次变化对应的现有物品");
-      return;
-    }
-    if (
-      action === "accept"
-      && (extracted?.action === "add_quantity" || extracted?.action === "consume_quantity")
-      && (!Number.isInteger(Number(draft.quantityDelta)) || Number(draft.quantityDelta) <= 0)
-    ) {
-      setMessage("本次增加或消耗数量必须是大于 0 的整数");
-      return;
-    }
-    if (action === "accept" && draft.acquiredAt && draft.openedAt && draft.openedAt < draft.acquiredAt) {
-      setMessage("开封日不能早于购入日");
-      return;
+  async function submitTask(
+    task: ConfirmationTask,
+    action: "accept" | "reject",
+    value: TaskDraft,
+    changed: DirtyFields,
+    closeDialog: boolean,
+  ) {
+    if (submitting) return;
+    if (action === "accept") {
+      const issue = validateTaskDraft(value);
+      if (issue) {
+        setMessage(issue);
+        return;
+      }
     }
     setSubmitting(true);
     setMessage(null);
     try {
-      const edits: Record<string, unknown> | undefined = action === "accept" ? {} : undefined;
-      if (edits && draft.resourceId) edits.resourceId = draft.resourceId;
-      if (edits && extracted?.action === "create") {
-        edits.resourceName = draft.resourceName.trim() || undefined;
-      }
-      if (edits && (extracted?.action === "create" || extracted?.action === "adjust_quantity")) {
-        const preservesExisting = extracted.action === "create" && Boolean(draft.resourceId);
-        if (!preservesExisting || extracted.quantity !== null || dirtyFields.quantity) {
-          edits.quantity = draft.quantity === "" ? undefined : Number(draft.quantity);
-        }
-        if (!preservesExisting || extracted.unit !== null || dirtyFields.unit) {
-          edits.unit = draft.unit.trim() || undefined;
-        }
-      }
-      if (edits && (extracted?.action === "add_quantity" || extracted?.action === "consume_quantity")) {
-        edits.quantityDelta = draft.quantityDelta === "" ? undefined : Number(draft.quantityDelta);
-        edits.unit = draft.unit.trim() || undefined;
-      }
-      if (edits && (extracted?.action === "create" || extracted?.action === "move")) {
-        const preservesExisting = extracted.action === "create" && Boolean(draft.resourceId);
-        if (!preservesExisting || extracted.targetSpaceId || extracted.targetSpaceName || dirtyFields.targetSpaceId) {
-          edits.targetSpaceId = draft.targetSpaceId || null;
-        }
-      }
-      if (edits && (extracted?.action === "create" || extracted?.action === "set_expiry")) {
-        const preservesExisting = extracted.action === "create" && Boolean(draft.resourceId);
-        if (!preservesExisting || extracted.expiresAt || dirtyFields.expiresAt) {
-          edits.expiresAt = draft.expiresAt ? new Date(`${draft.expiresAt}T12:00:00+08:00`).toISOString() : null;
-        }
-      }
-      if (edits && extracted?.action === "add_quantity") {
-        edits.expiresAt = draft.expiresAt ? new Date(`${draft.expiresAt}T12:00:00+08:00`).toISOString() : null;
-        edits.acquiredAt = draft.acquiredAt ? new Date(`${draft.acquiredAt}T12:00:00+08:00`).toISOString() : null;
-        edits.openedAt = draft.openedAt ? new Date(`${draft.openedAt}T12:00:00+08:00`).toISOString() : null;
-        edits.batchLabel = draft.batchLabel.trim() || null;
-      }
-      const payload = await api<{ message?: string }>(`/api/tasks/${selectedTask.id}`, {
+      const payload = await api<{ message?: string }>(`/api/tasks/${task.id}`, {
         method: "PATCH",
-        body: JSON.stringify({ action, edits }),
+        body: JSON.stringify({
+          action,
+          edits: action === "accept" ? editsForTask(task, value, changed) : undefined,
+        }),
       });
-      setSelectedTask(null);
+      if (closeDialog) setSelectedTask(null);
+      setTaskSpaceSelections((current) => {
+        const next = { ...current };
+        delete next[task.id];
+        return next;
+      });
       setMessage(payload.message || (action === "accept" ? "家庭状态已更新" : "已拒绝这条推断"));
       await Promise.all([load(true), onChanged()]);
     } catch (error) {
@@ -333,7 +584,11 @@ export function TasksView({ spaces, onChanged }: TasksViewProps) {
     }
   }
 
-  const selectedObservation = selectedTask ? observationFor(selectedTask) : null;
+  async function resolveTask(action: "accept" | "reject", event?: FormEvent) {
+    event?.preventDefault();
+    if (!selectedTask || submitting) return;
+    await submitTask(selectedTask, action, draft, dirtyFields, true);
+  }
 
   async function rejectTask(task: ConfirmationTask) {
     if (submitting || !window.confirm(`拒绝“${task.title}”？这不会修改家庭资源。`)) return;
@@ -415,7 +670,16 @@ export function TasksView({ spaces, onChanged }: TasksViewProps) {
         <div className="center-state"><LoaderCircle className="spin" /><p>正在整理家庭待办…</p></div>
       ) : (
         <>
-          {totalActionCount === 0 && (
+          {aiProcessing > 0 && (
+            <div className="notice" role="status" aria-live="polite">
+              <LoaderCircle className="spin" size={18} />
+              {imageProcessing > 0
+                ? `正在识别 ${imageProcessing} 组照片，结果会自动出现在下方…`
+                : `正在处理 ${aiProcessing} 条智能记录…`}
+            </div>
+          )}
+
+          {totalActionCount === 0 && aiProcessing === 0 && (
             <div className="empty-state"><ShieldCheck size={28} /><h2>家里暂时没有待办</h2><p>临期、低库存和需要确认的记录会直接出现在这里。</p></div>
           )}
 
@@ -437,6 +701,38 @@ export function TasksView({ spaces, onChanged }: TasksViewProps) {
               <div className="task-list">
                 {tasks.map((task) => {
                   const extracted = observationFor(task);
+                  const imageTask = isImageObservation(extracted);
+                  const evidenceAssetIds = imageAssetIdsFor(extracted);
+                  const hasStorageAction = extracted?.action === "create" || extracted?.action === "move";
+                  const selectedSpaceId = hasStorageAction ? taskStorageSelection(task) : "";
+                  const matchedResource = extracted?.resourceId
+                    ? availableResources.find((resource) => resource.id === extracted.resourceId)
+                    : uniquelyMatchingResource(availableResources, extracted?.resourceName);
+                  const supportsQuickConfirm = hasStorageAction || (
+                    imageTask && extracted?.action === "add_quantity"
+                  );
+                  const quickDraft = supportsQuickConfirm ? draftForTask(task, selectedSpaceId) : null;
+                  const quickIssue = quickDraft ? validateTaskDraft(quickDraft) : null;
+                  const ambiguities = ambiguityMessagesFor(extracted);
+                  const ambiguityIssue = imageTask && ambiguities.length > 0
+                    ? "日期识别有疑问，请先编辑确认"
+                    : null;
+                  const quickBlockIssue = quickIssue || ambiguityIssue;
+                  const selectedStorageSpace = selectedSpaceId
+                    ? storageSpaces.find((space) => space.id === selectedSpaceId)
+                    : undefined;
+                  const locationLabel = selectedStorageSpace?.pathLabel
+                    || selectedStorageSpace?.name
+                    || matchedResource?.space?.pathLabel
+                    || matchedResource?.pathLabel
+                    || extracted?.targetSpaceName
+                    || "未识别";
+                  const quantityValue = extracted?.action === "add_quantity"
+                    ? extracted.quantityDelta ?? extracted.quantity
+                    : extracted?.quantity;
+                  const quantityLabel = quantityValue == null
+                    ? "未识别"
+                    : `${quantityValue} ${extracted?.unit || matchedResource?.unit || "件"}`;
                   return (
                     <article className={`task-card risk-${task.riskLevel}`} key={task.id}>
                       <div className="task-card-heading">
@@ -445,12 +741,100 @@ export function TasksView({ spaces, onChanged }: TasksViewProps) {
                       </div>
                       <h3>{task.title}</h3>
                       <p>{task.summary}</p>
-                      {extracted?.mediaAssetId && <Image className="task-evidence" src={`/api/media/${extracted.mediaAssetId}`} alt="本次图片盘点证据" width={520} height={280} unoptimized />}
-                      {task.observation?.rawText && <blockquote>“{task.observation.rawText}”</blockquote>}
-                      {extracted && <div className="extraction-line"><span>{extracted.action}</span><strong>{extracted.resourceName || "未知物品"}</strong><span>{extracted.targetSpaceName || "位置待补充"}</span></div>}
+                      {evidenceAssetIds.length > 0 && (
+                        <div className="task-evidence-grid">
+                          {evidenceAssetIds.map((assetId, index) => (
+                            <Image
+                              className="task-evidence"
+                              src={`/api/media/${assetId}`}
+                              alt={evidenceAssetIds.length > 1
+                                ? (index === 0 ? "商品正面照片" : "包装日期特写照片")
+                                : "本次图片盘点证据"}
+                              width={520}
+                              height={280}
+                              unoptimized
+                              key={assetId}
+                            />
+                          ))}
+                        </div>
+                      )}
+                      {imageTask && extracted ? (
+                        <div className="settings-card task-food-facts" aria-label="照片识别结果">
+                          <div className="setting-row"><span>物品名称</span><strong>{extracted.resourceName || "未识别"}</strong></div>
+                          <div className="setting-row"><span>数量</span><strong>{quantityLabel}</strong></div>
+                          <div className="setting-row"><span>存放位置</span><strong>{locationLabel}</strong></div>
+                          <div className="setting-row"><span>生产日</span><strong>{formatShanghaiCalendarDate(extracted.producedAt) || "未识别"}</strong></div>
+                          <div className="setting-row"><span>保质期</span><strong>{shelfLifeLabel(extracted.shelfLifeValue, extracted.shelfLifeUnit)}</strong></div>
+                          <div className="setting-row">
+                            <span>到期日</span>
+                            <strong>
+                              {formatShanghaiCalendarDate(extracted.expiresAt) || "未识别"}
+                              {extracted.dateSource === "produced_plus_shelf_life" ? " · 程序推算" : ""}
+                            </strong>
+                          </div>
+                          <div className="setting-row"><span>批次</span><strong>{extracted.batchLabel || "未识别"}</strong></div>
+                        </div>
+                      ) : (
+                        <>
+                          {task.observation?.rawText && <blockquote>“{task.observation.rawText}”</blockquote>}
+                          {extracted && <div className="extraction-line"><span>{extracted.action}</span><strong>{extracted.resourceName || "未知物品"}</strong><span>{extracted.targetSpaceName || "位置待补充"}</span></div>}
+                        </>
+                      )}
+                      {imageTask && extracted?.rawDateText && <blockquote>包装日期原文：“{extracted.rawDateText}”</blockquote>}
+                      {ambiguities.length > 0 && (
+                        <div className="notice error-notice task-ambiguity-notice" role="alert">
+                          <AlertTriangle size={18} />
+                          <span>日期识别有疑问：{ambiguities.join("；")}。请编辑后再确认入库。</span>
+                        </div>
+                      )}
+                      {hasStorageAction && (
+                        <div className={`task-location-picker ${selectedSpaceId ? "" : "missing"}`}>
+                          <label htmlFor={`task-location-${task.id}`}>
+                            <span><MapPin size={18} />存放地点</span>
+                            <select
+                              id={`task-location-${task.id}`}
+                              required
+                              value={selectedSpaceId}
+                              disabled={submitting}
+                              aria-describedby={`task-location-help-${task.id}`}
+                              onChange={(event) => setTaskSpaceSelections((current) => ({
+                                ...current,
+                                [task.id]: event.target.value,
+                              }))}
+                            >
+                              <option value="">请选择房间 / 家具 / 储物格</option>
+                              {storageSpaces.map((space) => (
+                                <option key={space.id} value={space.id}>{space.pathLabel || space.name}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <small id={`task-location-help-${task.id}`}>
+                            {selectedStorageSpace
+                              ? <><CheckCircle2 size={15} />确认后存入：{selectedStorageSpace.pathLabel || selectedStorageSpace.name}</>
+                              : <><AlertTriangle size={15} />{extracted?.targetSpaceName
+                                  ? `${imageTask ? "识别结果" : "对话"}提到“${extracted.targetSpaceName}”，请选择对应的具体储物格。`
+                                  : `${imageTask ? "照片" : "对话"}中没有明确地点，请选择具体储物格后确认。`}</>}
+                          </small>
+                        </div>
+                      )}
+                      {quickDraft && quickBlockIssue && (
+                        <p className="task-confirm-hint">{quickBlockIssue}，可以进入“{imageTask ? "编辑识别结果" : "修改其他内容"}”补充。</p>
+                      )}
                       <div className="task-actions">
-                        <button type="button" className="ghost-button" onClick={() => void rejectTask(task)} disabled={submitting}><X size={16} /> 拒绝</button>
-                        <button type="button" className="primary-action" onClick={() => editTask(task)}><Check size={16} /> 检查并确认</button>
+                        <button type="button" className="ghost-button" onClick={() => void rejectTask(task)} disabled={submitting}><X size={16} /> {imageTask ? "不记录" : "拒绝"}</button>
+                        <button type="button" className="ghost-button" onClick={() => editTask(task)} disabled={submitting}><Pencil size={16} /> {imageTask ? "编辑识别结果" : "修改其他内容"}</button>
+                        {quickDraft && (
+                          <button
+                            type="button"
+                            className="primary-action"
+                            disabled={submitting || Boolean(quickBlockIssue)}
+                            title={quickBlockIssue || undefined}
+                            onClick={() => void submitTask(task, "accept", quickDraft, CLEAN_FIELDS, false)}
+                          >
+                            {submitting ? <LoaderCircle className="spin" size={17} /> : <CheckCircle2 size={17} />}
+                            {submitting ? (imageTask ? "入库中…" : "确认中…") : (imageTask ? "确认入库" : "确认记录")}
+                          </button>
+                        )}
                       </div>
                     </article>
                   );
@@ -479,8 +863,52 @@ export function TasksView({ spaces, onChanged }: TasksViewProps) {
             <section>
               <div className="section-heading"><h2>可以顺手优化</h2><span className="muted">{recommendationCount} 项建议</span></div>
               <div className="recommendation-grid">
-                {insights.storageSuggestions.map((item) => <article key={item.id}><Sparkles size={20} /><h3>{item.title}</h3><p>{item.reason}</p></article>)}
-                {insights.declutter.map((item) => <article key={item.id}><span className="score-badge">{item.score}</span><h3>{item.name}</h3><p>{item.reason}</p></article>)}
+                {insights.storageSuggestions.map((item) => {
+                  const linkedResourceCount = item.resourceIds.filter((resourceId) => (
+                    availableResources.some((resource) => resource.id === resourceId)
+                  )).length;
+                  return (
+                    <article className="recommendation-card" key={item.id}>
+                      <Sparkles size={20} />
+                      <h3>{item.title}</h3>
+                      <p>{item.reason}</p>
+                      <small>{item.targetSpaceName ? `建议位置：${item.targetSpaceName}` : "打开后选择具体储物格"}</small>
+                      <div className="recommendation-card-actions">
+                        <button
+                          type="button"
+                          className="ghost-button"
+                          disabled={linkedResourceCount === 0}
+                          onClick={() => setSelectedStorageSuggestion(item)}
+                        >
+                          <MapPin size={17} />
+                          {linkedResourceCount > 1 ? `设置 ${linkedResourceCount} 件` : "设置位置"}
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+                {insights.declutter.map((item) => {
+                  const resourceAvailable = availableResources.some((resource) => resource.id === item.id);
+                  return (
+                    <article className="recommendation-card" key={item.id}>
+                      <Archive size={20} />
+                      <span className="score-badge">{item.score}</span>
+                      <h3>{item.name}</h3>
+                      <p>{item.reason}</p>
+                      <small>建议动作：{declutterActionLabel(item.recommendation)}</small>
+                      <div className="recommendation-card-actions">
+                        <button
+                          type="button"
+                          className="ghost-button"
+                          disabled={!resourceAvailable}
+                          onClick={() => setSelectedDeclutterSuggestion(item)}
+                        >
+                          <Pencil size={17} /> 查看并处理
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
             </section>
           )}
@@ -531,25 +959,68 @@ export function TasksView({ spaces, onChanged }: TasksViewProps) {
 
       <AppDialog
         open={selectedTask !== null}
-        title="确认家庭变化"
-        description="请核对 AI 的理解。确认后才会修改正式的家庭资源状态。"
+        title={selectedTaskIsImage ? "编辑识别结果" : "编辑并确认"}
+        description={selectedTaskIsImage
+          ? "核对照片里的物品、数量和日期，确认后才会入库。"
+          : "可以修改 AI 识别的操作、物品、数量和位置，保存后才会更新家庭状态。"}
         onClose={() => setSelectedTask(null)}
-        footer={<><button type="button" className="ghost-button" onClick={() => void resolveTask("reject")} disabled={submitting}>拒绝</button><button type="submit" form="task-confirm-form" className="primary-action" disabled={submitting}>{submitting ? "处理中…" : "确认更新"}</button></>}
+        footer={<><button type="button" className="ghost-button" onClick={() => void resolveTask("reject")} disabled={submitting}>{selectedTaskIsImage ? "不记录" : "拒绝"}</button><button type="submit" form="task-confirm-form" className="primary-action" disabled={submitting}>{submitting ? (selectedTaskIsImage ? "入库中…" : "保存中…") : (selectedTaskIsImage ? "确认入库" : "保存并确认")}</button></>}
       >
+        {selectedTaskIsImage && selectedTaskAmbiguities.length > 0 && (
+          <div className="notice error-notice" role="alert">
+            <AlertTriangle size={18} />
+            <span>日期识别有疑问：{selectedTaskAmbiguities.join("；")}。请根据照片修正下方字段。</span>
+          </div>
+        )}
         <form id="task-confirm-form" className="form-grid two-column" onSubmit={(event) => void resolveTask("accept", event)}>
-          {selectedObservation?.action === "create" && <label className="wide"><span>物品名称</span><input required value={draft.resourceName} onChange={(event) => setDraft((value) => ({ ...value, resourceName: event.target.value }))} /></label>}
-          <label className="wide"><span>{selectedObservation?.action === "create" ? "关联现有物品（可选）" : "要更新的现有物品"}</span><select required={selectedObservation?.action !== "create"} value={draft.resourceId} onChange={(event) => setDraft((value) => ({ ...value, resourceId: event.target.value }))}><option value="">{selectedObservation?.action === "create" ? "作为新物品加入" : "请选择现有物品"}</option>{availableResources.map((resource) => <option key={resource.id} value={resource.id}>{resource.name} · {resource.space?.pathLabel || "位置未知"}</option>)}</select></label>
-          {(selectedObservation?.action === "create" || selectedObservation?.action === "adjust_quantity") && <label><span>确认后的总数量</span><input min="0" type="number" value={draft.quantity} onChange={(event) => { setDraft((value) => ({ ...value, quantity: event.target.value })); setDirtyFields((value) => ({ ...value, quantity: true })); }} /></label>}
-          {(selectedObservation?.action === "create" || selectedObservation?.action === "adjust_quantity") && <label><span>单位</span><input value={draft.unit} onChange={(event) => { setDraft((value) => ({ ...value, unit: event.target.value })); setDirtyFields((value) => ({ ...value, unit: true })); }} /></label>}
-          {(selectedObservation?.action === "add_quantity" || selectedObservation?.action === "consume_quantity") && <label><span>{selectedObservation.action === "add_quantity" ? "本次增加数量" : "本次消耗数量"}</span><input required min="1" type="number" value={draft.quantityDelta} onChange={(event) => { setDraft((value) => ({ ...value, quantityDelta: event.target.value })); setDirtyFields((value) => ({ ...value, quantityDelta: true })); }} /></label>}
-          {(selectedObservation?.action === "add_quantity" || selectedObservation?.action === "consume_quantity") && <label><span>单位</span><input required value={draft.unit} onChange={(event) => { setDraft((value) => ({ ...value, unit: event.target.value })); setDirtyFields((value) => ({ ...value, unit: true })); }} /></label>}
-          {(selectedObservation?.action === "create" || selectedObservation?.action === "move") && <label className="wide"><span>目标空间</span><select value={draft.targetSpaceId} onChange={(event) => { setDraft((value) => ({ ...value, targetSpaceId: event.target.value })); setDirtyFields((value) => ({ ...value, targetSpaceId: true })); }}><option value="">保持未知 / 稍后补充</option>{availableSpaces.map((space) => <option key={space.id} value={space.id}>{space.pathLabel || space.name}</option>)}</select></label>}
-          {(selectedObservation?.action === "create" || selectedObservation?.action === "set_expiry" || selectedObservation?.action === "add_quantity") && <label className={selectedObservation?.action === "add_quantity" ? "" : "wide"}><span>{selectedObservation?.action === "add_quantity" ? "本批次到期日" : "到期日"}</span><input type="date" value={draft.expiresAt} onChange={(event) => { setDraft((value) => ({ ...value, expiresAt: event.target.value })); setDirtyFields((value) => ({ ...value, expiresAt: true })); }} /></label>}
-          {selectedObservation?.action === "add_quantity" && <label><span>批次标签（可选）</span><input maxLength={80} value={draft.batchLabel} onChange={(event) => { setDraft((value) => ({ ...value, batchLabel: event.target.value })); setDirtyFields((value) => ({ ...value, batchLabel: true })); }} placeholder="例如：7 月采购" /></label>}
-          {selectedObservation?.action === "add_quantity" && <label><span>购入日（可选）</span><input type="date" value={draft.acquiredAt} onChange={(event) => { setDraft((value) => ({ ...value, acquiredAt: event.target.value })); setDirtyFields((value) => ({ ...value, acquiredAt: true })); }} /></label>}
-          {selectedObservation?.action === "add_quantity" && <label><span>开封日（可选）</span><input type="date" value={draft.openedAt} onChange={(event) => { setDraft((value) => ({ ...value, openedAt: event.target.value })); setDirtyFields((value) => ({ ...value, openedAt: true })); }} /></label>}
+          <label className="wide"><span>这次要做什么</span><select value={draft.action} onChange={(event) => setDraft((value) => ({ ...value, action: event.target.value as TaskDraft["action"] }))}><option value="create">新增物品</option><option value="move">移动位置</option><option value="adjust_quantity">设置总数量</option><option value="add_quantity">增加库存</option><option value="consume_quantity">消耗库存</option><option value="set_expiry">设置保质期</option></select></label>
+          {draft.action === "create" && <label className="wide"><span>物品名称</span><input required value={draft.resourceName} onChange={(event) => setDraft((value) => ({ ...value, resourceName: event.target.value }))} /></label>}
+          <label className="wide"><span>{draft.action === "create" ? "关联现有物品（可选）" : "要更新的现有物品"}</span><select required={draft.action !== "create"} value={draft.resourceId} onChange={(event) => setDraft((value) => ({ ...value, resourceId: event.target.value }))}><option value="">{draft.action === "create" ? "作为新物品加入" : "请选择现有物品"}</option>{availableResources.map((resource) => <option key={resource.id} value={resource.id}>{resource.name} · {resource.space?.pathLabel || "位置未知"}</option>)}</select></label>
+          {selectedTaskHasFoodFields && draft.action === "create" && <label><span>品牌（可选）</span><input value={draft.brand} onChange={(event) => { setDraft((value) => ({ ...value, brand: event.target.value })); setDirtyFields((value) => ({ ...value, brand: true })); }} /></label>}
+          {selectedTaskHasFoodFields && draft.action === "create" && <label><span>包装规格（可选）</span><input value={draft.sizeLabel} onChange={(event) => { setDraft((value) => ({ ...value, sizeLabel: event.target.value })); setDirtyFields((value) => ({ ...value, sizeLabel: true })); }} placeholder="例如：250 mL" /></label>}
+          {(draft.action === "create" || draft.action === "adjust_quantity") && <label><span>确认后的总数量</span><input min="0" type="number" value={draft.quantity} onChange={(event) => { setDraft((value) => ({ ...value, quantity: event.target.value })); setDirtyFields((value) => ({ ...value, quantity: true })); }} /></label>}
+          {(draft.action === "create" || draft.action === "adjust_quantity") && <label><span>单位</span><input value={draft.unit} onChange={(event) => { setDraft((value) => ({ ...value, unit: event.target.value })); setDirtyFields((value) => ({ ...value, unit: true })); }} /></label>}
+          {(draft.action === "add_quantity" || draft.action === "consume_quantity") && <label><span>{draft.action === "add_quantity" ? "本次增加数量" : "本次消耗数量"}</span><input required min="1" type="number" value={draft.quantityDelta} onChange={(event) => { setDraft((value) => ({ ...value, quantityDelta: event.target.value })); setDirtyFields((value) => ({ ...value, quantityDelta: true })); }} /></label>}
+          {(draft.action === "add_quantity" || draft.action === "consume_quantity") && <label><span>单位</span><input required value={draft.unit} onChange={(event) => { setDraft((value) => ({ ...value, unit: event.target.value })); setDirtyFields((value) => ({ ...value, unit: true })); }} /></label>}
+          {(draft.action === "create" || draft.action === "move") && <label className="wide"><span>存放地点</span><select required value={draft.targetSpaceId} onChange={(event) => { setDraft((value) => ({ ...value, targetSpaceId: event.target.value })); setDirtyFields((value) => ({ ...value, targetSpaceId: true })); }}><option value="" disabled>请选择房间 / 家具 / 储物格</option>{storageSpaces.map((space) => <option key={space.id} value={space.id}>{space.pathLabel || space.name}</option>)}</select></label>}
+          {selectedTaskHasFoodFields && <label><span>生产日（可选）</span><input type="date" value={draft.producedAt} onChange={(event) => { setDraft((value) => ({ ...value, producedAt: event.target.value })); setDirtyFields((value) => ({ ...value, producedAt: true })); }} /></label>}
+          {selectedTaskHasFoodFields && <label><span>保质期数值（可选）</span><input min="1" max="10000" type="number" value={draft.shelfLifeValue} onChange={(event) => { setDraft((value) => ({ ...value, shelfLifeValue: event.target.value })); setDirtyFields((value) => ({ ...value, shelfLifeValue: true })); }} placeholder="例如：7" /></label>}
+          {selectedTaskHasFoodFields && <label><span>保质期单位</span><select value={draft.shelfLifeUnit} onChange={(event) => { setDraft((value) => ({ ...value, shelfLifeUnit: event.target.value as TaskDraft["shelfLifeUnit"] })); setDirtyFields((value) => ({ ...value, shelfLifeUnit: true })); }}><option value="">未识别</option><option value="day">天</option><option value="month">月</option><option value="year">年</option></select></label>}
+          {(draft.action === "create" || draft.action === "set_expiry" || draft.action === "add_quantity") && <label className={draft.action === "add_quantity" || selectedTaskHasFoodFields ? "" : "wide"}><span>{draft.action === "add_quantity" ? "本批次到期日" : draft.dateSource === "produced_plus_shelf_life" ? "到期日（程序推算）" : "到期日"}</span><input type="date" value={draft.expiresAt} onChange={(event) => { setDraft((value) => ({ ...value, expiresAt: event.target.value, dateSource: event.target.value ? "explicit_expiry" : (value.dateSource === "explicit_expiry" ? "none" : value.dateSource) })); setDirtyFields((value) => ({ ...value, expiresAt: true, dateSource: true })); }} /></label>}
+          {(draft.action === "add_quantity" || selectedTaskHasFoodFields) && <label><span>批次（可选）</span><input maxLength={120} value={draft.batchLabel} onChange={(event) => { setDraft((value) => ({ ...value, batchLabel: event.target.value })); setDirtyFields((value) => ({ ...value, batchLabel: true })); }} placeholder="包装批号或采购批次" /></label>}
+          {(draft.action === "add_quantity" || selectedTaskHasFoodFields) && <label><span>购入日（可选）</span><input type="date" value={draft.acquiredAt} onChange={(event) => { setDraft((value) => ({ ...value, acquiredAt: event.target.value })); setDirtyFields((value) => ({ ...value, acquiredAt: true })); }} /></label>}
+          {(draft.action === "add_quantity" || selectedTaskHasFoodFields) && <label><span>开封日（可选）</span><input type="date" value={draft.openedAt} onChange={(event) => { setDraft((value) => ({ ...value, openedAt: event.target.value })); setDirtyFields((value) => ({ ...value, openedAt: true })); }} /></label>}
+          {selectedTaskHasFoodFields && <label><span>储存条件（可选）</span><input value={draft.storageCondition} onChange={(event) => { setDraft((value) => ({ ...value, storageCondition: event.target.value })); setDirtyFields((value) => ({ ...value, storageCondition: true })); }} placeholder="例如：0–4℃ 冷藏" /></label>}
+          {selectedTaskHasFoodFields && <label><span>开封后保质天数（可选）</span><input min="1" max="10000" type="number" value={draft.openedShelfLifeDays} onChange={(event) => { setDraft((value) => ({ ...value, openedShelfLifeDays: event.target.value })); setDirtyFields((value) => ({ ...value, openedShelfLifeDays: true })); }} /></label>}
+          {selectedTaskHasFoodFields && <label className="wide"><span>日期依据</span><select value={draft.dateSource} onChange={(event) => { setDraft((value) => ({ ...value, dateSource: event.target.value as TaskDraft["dateSource"] })); setDirtyFields((value) => ({ ...value, dateSource: true })); }}><option value="">未识别</option><option value="explicit_expiry">包装明确标注到期日</option><option value="produced_plus_shelf_life">生产日 + 保质期推算</option><option value="ambiguous">日期含义仍有疑问</option><option value="none">包装未标明日期</option></select></label>}
+          {selectedTaskHasFoodFields && <label className="wide"><span>包装日期原文（可选）</span><textarea rows={2} maxLength={2000} value={draft.rawDateText} onChange={(event) => { setDraft((value) => ({ ...value, rawDateText: event.target.value })); setDirtyFields((value) => ({ ...value, rawDateText: true })); }} placeholder="照片上可见的生产日、保质期或到期日原文" /></label>}
         </form>
       </AppDialog>
+
+      <RecommendationActionDialog
+        suggestion={selectedStorageSuggestion}
+        resources={availableResources}
+        spaces={availableSpaces}
+        onClose={() => setSelectedStorageSuggestion(null)}
+        onSaved={refreshRecommendations}
+      />
+
+      <ResourceEditorDialog
+        resource={selectedDeclutterResource}
+        spaces={availableSpaces}
+        onClose={() => setSelectedDeclutterSuggestion(null)}
+        onSaved={refreshRecommendations}
+        recommendationNote={selectedDeclutterSuggestion
+          ? `断舍离建议：${selectedDeclutterSuggestion.reason}`
+          : null}
+        allowArchive
+        archiveActionLabel={selectedDeclutterSuggestion
+          ? declutterArchiveLabel(selectedDeclutterSuggestion.recommendation)
+          : null}
+        archiveReason={selectedDeclutterSuggestion
+          ? `根据断舍离建议已${declutterActionLabel(selectedDeclutterSuggestion.recommendation)}：${selectedDeclutterSuggestion.reason}`.slice(0, 500)
+          : null}
+      />
     </div>
   );
 }

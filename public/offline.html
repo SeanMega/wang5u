@@ -10,7 +10,7 @@
       * { box-sizing: border-box; }
       body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 28px; background: #f4f1e8; color: #203b32; }
       main { width: min(100%, 420px); padding: 34px 28px; border: 1px solid #d8d2c2; border-radius: 28px; background: #fffdf7; box-shadow: 0 18px 45px rgba(32, 59, 50, .10); }
-      .mark { width: 54px; height: 54px; display: grid; place-items: center; border-radius: 17px; background: #203b32; color: #f4f1e8; font-size: 26px; font-weight: 700; }
+      .mark { width: 54px; height: 54px; display: block; object-fit: cover; overflow: hidden; border: 1px solid rgba(32, 59, 50, .14); border-radius: 17px; background: #f4f1e8; }
       h1 { margin: 22px 0 10px; font-size: 26px; letter-spacing: -.03em; }
       p { margin: 0; line-height: 1.7; color: #5f675e; }
       button { width: 100%; margin-top: 26px; padding: 13px 18px; border: 0; border-radius: 14px; background: #d78145; color: #fff; font: inherit; font-weight: 650; cursor: pointer; }
@@ -18,7 +18,7 @@
   </head>
   <body>
     <main>
-      <div class="mark" aria-hidden="true">忘</div>
+      <img class="mark" src="/icons/logo-mark-128.png" alt="" aria-hidden="true" />
       <h1>现在暂时连不上家庭服务</h1>
       <p>忘无忧的家庭数据仍安全保存在家中。请检查局域网或 NAS 转发连接后再试。</p>
       <button type="button" onclick="location.reload()">重新连接</button>

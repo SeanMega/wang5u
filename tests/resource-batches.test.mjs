@@ -12,6 +12,10 @@ const {
   projectBatchInventory,
   snapshotBatchSet,
 } = await import("../lib/resource-batches.ts");
+const {
+  resourceBatchCreateSchema,
+  resourceBatchUpdateSchema,
+} = await import("../lib/validation.ts");
 
 function batch(id, quantity, overrides = {}) {
   return {
@@ -113,16 +117,47 @@ test("完整批次快照按 ID 稳定排序并能识别后续批次变化", () =
   const firstId = "20000000-0000-4000-8000-000000000001";
   const secondId = "20000000-0000-4000-8000-000000000002";
   const rows = [
-    batchRow(secondId, 3),
+    batchRow(secondId, 3, {
+      producedAt: new Date("2026-07-20T00:00:00.000Z"),
+      shelfLifeValue: 12,
+      shelfLifeUnit: "day",
+      openedShelfLifeDays: 2,
+      storageCondition: "2–6℃冷藏",
+      rawDateText: "生产日期 2026/07/20 保质期12天",
+      dateSource: "produced_plus_shelf_life",
+    }),
     batchRow(firstId, 2, { expiresAt: new Date("2026-08-01T00:00:00.000Z") }),
   ];
   const snapshots = snapshotBatchSet(rows);
 
   assert.deepEqual(snapshots.map((snapshot) => snapshot.id), [firstId, secondId]);
+  assert.deepEqual(snapshots[1], {
+    id: secondId,
+    resourceId,
+    label: null,
+    quantity: 3,
+    unit: "盒",
+    producedAt: "2026-07-20T00:00:00.000Z",
+    shelfLifeValue: 12,
+    shelfLifeUnit: "day",
+    openedShelfLifeDays: 2,
+    expiresAt: null,
+    acquiredAt: null,
+    openedAt: null,
+    storageCondition: "2–6℃冷藏",
+    rawDateText: "生产日期 2026/07/20 保质期12天",
+    dateSource: "produced_plus_shelf_life",
+    source: "manual",
+    archivedAt: null,
+  });
   assert.equal(batchInventorySnapshotSchema.safeParse({ before: snapshots, after: snapshots }).success, true);
   assert.equal(batchSnapshotSetMatches([...snapshots].reverse(), rows), true);
   assert.equal(batchSnapshotSetMatches(snapshots, [rows[0], { ...rows[1], quantity: 1 }]), false);
   assert.equal(batchSnapshotSetMatches(snapshots, [rows[0], { ...rows[1], archivedAt: new Date() }]), false);
+  assert.equal(batchSnapshotSetMatches(snapshots, [rows[0], {
+    ...rows[1],
+    rawDateText: "生产日期已被后续操作修改",
+  }]), false);
 });
 
 test("批次事件快照拒绝重复 ID 与跨资源的非法字段", () => {
@@ -140,6 +175,24 @@ test("批次事件快照拒绝重复 ID 与跨资源的非法字段", () => {
   };
 
   assert.equal(batchInventorySnapshotSchema.safeParse({ before: [snapshot], after: [snapshot] }).success, true);
+  const legacyParsed = batchInventorySnapshotSchema.parse({ before: [snapshot], after: [snapshot] });
+  assert.deepEqual({
+    producedAt: legacyParsed.before[0].producedAt,
+    shelfLifeValue: legacyParsed.before[0].shelfLifeValue,
+    shelfLifeUnit: legacyParsed.before[0].shelfLifeUnit,
+    openedShelfLifeDays: legacyParsed.before[0].openedShelfLifeDays,
+    storageCondition: legacyParsed.before[0].storageCondition,
+    rawDateText: legacyParsed.before[0].rawDateText,
+    dateSource: legacyParsed.before[0].dateSource,
+  }, {
+    producedAt: null,
+    shelfLifeValue: null,
+    shelfLifeUnit: null,
+    openedShelfLifeDays: null,
+    storageCondition: null,
+    rawDateText: null,
+    dateSource: null,
+  });
   assert.equal(batchInventorySnapshotSchema.safeParse({ before: [snapshot, snapshot], after: [] }).success, false);
   assert.equal(batchInventorySnapshotSchema.safeParse({
     before: [snapshot],
@@ -149,4 +202,50 @@ test("批次事件快照拒绝重复 ID 与跨资源的非法字段", () => {
     before: [{ ...snapshot, quantity: -1 }],
     after: [],
   }).success, false);
+});
+
+test("手工批次 API 严格校验食品日期元数据与保质期字段组合", () => {
+  const valid = resourceBatchCreateSchema.safeParse({
+    quantity: 1,
+    producedAt: "2026-08-01T00:00:00.000Z",
+    shelfLifeValue: 8,
+    shelfLifeUnit: "day",
+    openedShelfLifeDays: 2,
+    storageCondition: "2–6℃冷藏",
+    rawDateText: "生产日期 2026/08/01 保质期8天",
+    dateSource: "produced_plus_shelf_life",
+  });
+  assert.equal(valid.success, true);
+  assert.ok(valid.success && valid.data.producedAt instanceof Date);
+
+  for (const input of [
+    { quantity: 1, shelfLifeValue: 8 },
+    { quantity: 1, shelfLifeUnit: "day" },
+    { quantity: 1, shelfLifeValue: null, shelfLifeUnit: "day" },
+    { quantity: 1, shelfLifeValue: 8, shelfLifeUnit: null },
+  ]) {
+    const parsed = resourceBatchCreateSchema.safeParse(input);
+    assert.equal(parsed.success, false);
+    assert.ok(!parsed.success && parsed.error.issues.some((issue) => /必须同时/.test(issue.message)));
+  }
+
+  assert.equal(resourceBatchCreateSchema.safeParse({
+    quantity: 1,
+    shelfLifeValue: 8,
+    shelfLifeUnit: "week",
+  }).success, false);
+  assert.equal(resourceBatchCreateSchema.safeParse({
+    quantity: 1,
+    openedShelfLifeDays: 0,
+  }).success, false);
+  assert.equal(resourceBatchCreateSchema.safeParse({
+    quantity: 1,
+    dateSource: "model_guess",
+  }).success, false);
+
+  assert.equal(resourceBatchUpdateSchema.safeParse({
+    shelfLifeValue: null,
+    shelfLifeUnit: null,
+  }).success, true);
+  assert.equal(resourceBatchUpdateSchema.safeParse({ shelfLifeValue: 30 }).success, false);
 });

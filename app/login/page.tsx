@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Image from "next/image";
 import { redirect } from "next/navigation";
 import { isAccessProtectionEnabled } from "@/lib/security";
 
@@ -21,7 +22,9 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
   return (
     <main className="login-page">
       <section className="login-card" aria-labelledby="login-title">
-        <div className="login-brand" aria-hidden="true">忘</div>
+        <div className="login-brand" aria-hidden="true">
+          <Image className="brand-logo-image" src="/icons/logo-mark-128.png" alt="" width={128} height={128} priority />
+        </div>
         <p className="login-eyebrow">家庭资源数字孪生</p>
         <h1 id="login-title">进入忘无忧</h1>
         <p className="login-intro">这是你家的私有服务。请输入管理员配置的家庭访问口令。</p>

@@ -1,4 +1,5 @@
-import { boolean, index, integer, jsonb, pgEnum, pgTable, text, timestamp, uniqueIndex, uuid, type AnyPgColumn } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { boolean, check, index, integer, jsonb, pgEnum, pgTable, text, timestamp, uniqueIndex, uuid, type AnyPgColumn } from "drizzle-orm/pg-core";
 
 export const observationStatus = pgEnum("observation_status", [
   "pending",
@@ -28,6 +29,9 @@ export const spaces = pgTable("spaces", {
   floorKey: text("floor_key"),
   mapX: integer("map_x"),
   mapY: integer("map_y"),
+  layoutColumns: integer("layout_columns"),
+  layoutOrder: integer("layout_order"),
+  layoutSpan: integer("layout_span"),
   archivedAt: timestamp("archived_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -42,6 +46,7 @@ export const resources = pgTable("resources", {
   householdId: uuid("household_id").notNull().references(() => households.id, { onDelete: "cascade" }),
   currentSpaceId: uuid("current_space_id").references(() => spaces.id, { onDelete: "set null" }),
   name: text("name").notNull(),
+  brand: text("brand"),
   category: text("category"),
   quantity: integer("quantity").notNull().default(1),
   unit: text("unit").notNull().default("件"),
@@ -78,9 +83,16 @@ export const resourceBatches = pgTable("resource_batches", {
   label: text("label"),
   quantity: integer("quantity").notNull(),
   unit: text("unit").notNull(),
+  producedAt: timestamp("produced_at", { withTimezone: true }),
+  shelfLifeValue: integer("shelf_life_value"),
+  shelfLifeUnit: text("shelf_life_unit"),
+  openedShelfLifeDays: integer("opened_shelf_life_days"),
   expiresAt: timestamp("expires_at", { withTimezone: true }),
   acquiredAt: timestamp("acquired_at", { withTimezone: true }),
   openedAt: timestamp("opened_at", { withTimezone: true }),
+  storageCondition: text("storage_condition"),
+  rawDateText: text("raw_date_text"),
+  dateSource: text("date_source"),
   source: text("source").notNull().default("manual"),
   archivedAt: timestamp("archived_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -89,6 +101,18 @@ export const resourceBatches = pgTable("resource_batches", {
   index("resource_batches_household_idx").on(table.householdId),
   index("resource_batches_resource_idx").on(table.resourceId),
   index("resource_batches_expiry_idx").on(table.expiresAt),
+  check(
+    "resource_batches_shelf_life_value_positive",
+    sql`${table.shelfLifeValue} IS NULL OR ${table.shelfLifeValue} > 0`,
+  ),
+  check(
+    "resource_batches_shelf_life_unit_supported",
+    sql`${table.shelfLifeUnit} IS NULL OR ${table.shelfLifeUnit} IN ('day', 'month', 'year')`,
+  ),
+  check(
+    "resource_batches_opened_shelf_life_days_positive",
+    sql`${table.openedShelfLifeDays} IS NULL OR ${table.openedShelfLifeDays} > 0`,
+  ),
 ]);
 
 export const observations = pgTable("observations", {

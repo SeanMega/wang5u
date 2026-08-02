@@ -1,51 +1,73 @@
 "use client";
 
 import {
-  Bell,
+  ArrowLeft,
+  CalendarClock,
   Camera,
   Check,
   Download,
-  Home,
-  ListChecks,
   LoaderCircle,
-  Plus,
+  PackagePlus,
   Search,
   Send,
-  Settings,
   ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import Image from "next/image";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppDrawer, type DrawerRoute } from "@/components/app-drawer";
 import type { DashboardData, SpaceSummary } from "@/components/app-types";
-import { HomeFloorplan } from "@/components/home-floorplan";
-import { SpacesView } from "@/components/spaces-view";
+import { FridgeView } from "@/components/fridge-view";
+import { HomeSpacesSection } from "@/components/home-spaces-section";
+import { InventoryView } from "@/components/inventory-view";
+import { QuickAddResource } from "@/components/quick-add-resource";
 import { TasksView } from "@/components/tasks-view";
+import { storageCellSpaces } from "@/lib/observation-location";
 
-type NavKey = "home" | "spaces" | "record" | "tasks" | "settings";
-
-const navItems: Array<{ key: NavKey; label: string; icon: typeof Home }> = [
-  { key: "home", label: "家", icon: Home },
-  { key: "record", label: "记录", icon: Plus },
-  { key: "tasks", label: "待办", icon: ListChecks },
-];
+type NavKey = "home" | "fridge" | "tasks" | "inventory" | "record" | "settings";
 
 const routeLabels: Record<NavKey, string> = {
-  home: "家里，一切有数",
-  spaces: "空间",
-  record: "记录",
+  home: "首页",
+  fridge: "我的冰箱",
+  inventory: "物品清单",
+  record: "拍照记录",
   tasks: "待办",
   settings: "设置",
 };
 
 function navFromHash(): NavKey {
   if (typeof window === "undefined") return "home";
-  const value = window.location.hash.slice(1) as NavKey;
-  return value in routeLabels ? value : "home";
+  const value = window.location.hash.slice(1).split("/")[0];
+  if (value === "spaces") return "home";
+  return Object.hasOwn(routeLabels, value) ? value as NavKey : "home";
+}
+
+function spaceTargetFromHash() {
+  if (typeof window === "undefined") return null;
+  const [route, spaceId] = window.location.hash.slice(1).split("/");
+  return route === "spaces" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(spaceId ?? "")
+    ? spaceId
+    : null;
+}
+
+function useFilePreview(file: File | null) {
+  const url = useMemo(() => file ? URL.createObjectURL(file) : null, [file]);
+
+  useEffect(() => {
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [url]);
+
+  return url;
 }
 
 export function HomeDashboard() {
-  const [active, setActive] = useState<NavKey>(() => navFromHash());
+  // Keep the first client render identical to the server render. The current
+  // hash is applied after hydration so reloading #spaces never causes a text
+  // mismatch between the "home" server shell and the client route.
+  const [active, setActive] = useState<NavKey>("home");
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -53,6 +75,10 @@ export function HomeDashboard() {
   const [submitting, setSubmitting] = useState(false);
   const [receipt, setReceipt] = useState<string | null>(null);
   const [spaceTargetId, setSpaceTargetId] = useState<string | null>(null);
+  const [photoTargetSpaceId, setPhotoTargetSpaceId] = useState<string | null>(null);
+  const [initialPhoto, setInitialPhoto] = useState<File | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
 
   const loadDashboard = useCallback(async () => {
     try {
@@ -69,9 +95,17 @@ export function HomeDashboard() {
   }, []);
 
   useEffect(() => {
-    const onHashChange = () => setActive(navFromHash());
+    const onHashChange = () => {
+      const targetSpaceId = spaceTargetFromHash();
+      setActive(navFromHash());
+      setSpaceTargetId(targetSpaceId);
+      if (targetSpaceId) window.history.replaceState(null, "", "#home");
+    };
     window.addEventListener("hashchange", onHashChange);
-    const initialLoad = window.setTimeout(() => void loadDashboard(), 0);
+    const initialLoad = window.setTimeout(() => {
+      onHashChange();
+      void loadDashboard();
+    }, 0);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void loadDashboard();
     }, 60_000);
@@ -82,16 +116,24 @@ export function HomeDashboard() {
     };
   }, [loadDashboard]);
 
-  function navigate(next: NavKey) {
+  function navigate(next: NavKey, options: { scrollTop?: boolean } = {}) {
     setActive(next);
+    setSpaceTargetId(null);
+    setDrawerOpen(false);
     window.history.replaceState(null, "", `#${next}`);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    if (options.scrollTop !== false) window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  function openSpaces(spaceId: string | null = null) {
-    setSpaceTargetId(spaceId);
-    navigate("spaces");
+  function openPhotoRecord(spaceId?: string, photo?: File) {
+    setPhotoTargetSpaceId(spaceId ?? null);
+    setInitialPhoto(photo ?? null);
+    navigate("record");
   }
+
+  const closeDrawer = useCallback(() => {
+    setDrawerOpen(false);
+    window.setTimeout(() => menuButtonRef.current?.focus(), 0);
+  }, []);
 
   const attentionCount = useMemo(
     () => (data?.pendingConfirmations ?? 0) + (data?.pendingInputs ?? 0) + (data?.notificationUnreadCount ?? 0),
@@ -124,47 +166,35 @@ export function HomeDashboard() {
 
   return (
     <main className="app-shell">
-      <aside className="desktop-rail" aria-label="主导航">
-        <div className="brand-mark">忘</div>
-        <div className="desktop-nav">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                className={active === item.key ? "rail-button active" : "rail-button"}
-                key={item.key}
-                onClick={() => navigate(item.key)}
-                aria-label={item.label}
-                aria-current={active === item.key ? "page" : undefined}
-              >
-                <Icon size={21} strokeWidth={1.8} />
-              </button>
-            );
-          })}
-        </div>
-      </aside>
+      <button
+        ref={menuButtonRef}
+        className="sidebar-trigger"
+        type="button"
+        aria-label="打开左侧导航"
+        aria-expanded={drawerOpen}
+        onClick={() => setDrawerOpen(true)}
+      >
+        <Image className="brand-logo-image" src="/icons/logo-mark-128.png" alt="" width={128} height={128} priority />
+      </button>
+
+      <AppDrawer
+        open={drawerOpen}
+        active={active}
+        attentionCount={attentionCount}
+        onClose={closeDrawer}
+        onNavigate={(route: DrawerRoute) => navigate(route)}
+      />
 
       <section className="page-wrap">
-        <header className="topbar">
-          <div>
-            <p className="eyebrow">{data?.householdName ?? "我的家"}</p>
+        {active !== "home" && (
+          <header className="route-heading">
+            <button className="route-back" type="button" aria-label="返回首页" onClick={() => navigate("home")}>
+              <ArrowLeft size={20} />
+              <span>首页</span>
+            </button>
             <h1>{routeLabels[active]}</h1>
-          </div>
-          <div className="topbar-actions">
-            {active === "home" && (
-              <button className="icon-button" aria-label="搜索家庭物品" onClick={() => openSpaces()}>
-                <Search size={20} />
-              </button>
-            )}
-            <button className="icon-button" aria-label="查看待办" onClick={() => navigate("tasks")}>
-              <Bell size={20} />
-              {attentionCount > 0 && <span className="notification-dot">{attentionCount}</span>}
-            </button>
-            <button className="icon-button" aria-label="打开设置" onClick={() => navigate("settings")}>
-              <Settings size={20} />
-            </button>
-          </div>
-        </header>
+          </header>
+        )}
 
         {error && active !== "home" && <div className="notice error-notice" role="alert">{error}</div>}
 
@@ -173,14 +203,15 @@ export function HomeDashboard() {
             data={data}
             loading={loading}
             error={error}
-            onSpace={(spaceId) => openSpaces(spaceId)}
+            initialSpaceId={spaceTargetId}
+            onAdvancedRecord={openPhotoRecord}
             onChanged={loadDashboard}
           />
         )}
 
-        {active === "spaces" && (
-          <SpacesView initialSpaces={data?.spaces ?? []} initialSpaceId={spaceTargetId} loading={loading} onChanged={loadDashboard} />
-        )}
+        {active === "inventory" && <InventoryView onChanged={loadDashboard} />}
+
+        {active === "fridge" && <FridgeView onChanged={loadDashboard} />}
 
         {active === "record" && (
           <RecordView
@@ -191,7 +222,13 @@ export function HomeDashboard() {
             receipt={receipt}
             aiConfigured={data?.aiConfigured ?? false}
             spaces={data?.spaces ?? []}
+            initialSpaceId={photoTargetSpaceId}
+            initialPhoto={initialPhoto}
             onChanged={loadDashboard}
+            onPhotoSubmitted={() => {
+              setInitialPhoto(null);
+              navigate("tasks");
+            }}
           />
         )}
 
@@ -204,24 +241,6 @@ export function HomeDashboard() {
         {active === "settings" && <SettingsView data={data} />}
       </section>
 
-      <nav className="bottom-nav" aria-label="主导航">
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          return (
-            <button
-              className={active === item.key ? "nav-button active" : "nav-button"}
-              key={item.key}
-              onClick={() => navigate(item.key)}
-              aria-current={active === item.key ? "page" : undefined}
-            >
-              <span className={item.key === "record" ? "record-icon" : ""}>
-                <Icon size={item.key === "record" ? 23 : 21} strokeWidth={1.9} />
-              </span>
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
-      </nav>
     </main>
   );
 }
@@ -230,15 +249,31 @@ function HomeView({
   data,
   loading,
   error,
-  onSpace,
+  initialSpaceId,
+  onAdvancedRecord,
   onChanged,
 }: {
   data: DashboardData | null;
   loading: boolean;
   error: string | null;
-  onSpace: (spaceId: string) => void;
+  initialSpaceId: string | null;
+  onAdvancedRecord: (spaceId?: string, photo?: File) => void;
   onChanged: () => Promise<void>;
 }) {
+  const [homeAction, setHomeAction] = useState<"record" | "find" | null>(null);
+
+  useEffect(() => {
+    if (!homeAction) return;
+    const timer = window.setTimeout(() => {
+      document.getElementById(homeAction === "record" ? "quick-add-space" : "home-item-search")?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [homeAction]);
+
+  function toggleHomeAction(nextAction: "record" | "find") {
+    setHomeAction((current) => current === nextAction ? null : nextAction);
+  }
+
   if (loading) {
     return <div className="center-state"><LoaderCircle className="spin" /><p>正在整理家里的状态…</p></div>;
   }
@@ -248,8 +283,50 @@ function HomeView({
   }
 
   return (
-    <div className="content-stack">
-      <HomeFloorplan homeMap={data.homeMap} onSpace={onSpace} onChanged={onChanged} />
+    <div className="home-one-screen">
+      <h1 className="visually-hidden">忘无忧首页</h1>
+      <div className="home-action-tabs" role="group" aria-label="首页操作">
+          <button
+            id="home-action-record"
+            className={homeAction === "record" ? "home-action-button record active" : "home-action-button record"}
+            type="button"
+            aria-label="记录物品"
+            aria-pressed={homeAction === "record"}
+            aria-controls="home-record-panel"
+            onClick={() => toggleHomeAction("record")}
+          >
+            <PackagePlus size={21} />
+            <span>记</span>
+          </button>
+          <button
+            id="home-action-find"
+            className={homeAction === "find" ? "home-action-button find active" : "home-action-button find"}
+            type="button"
+            aria-label="查找物品"
+            aria-pressed={homeAction === "find"}
+            aria-controls="home-find-panel"
+            onClick={() => toggleHomeAction("find")}
+          >
+            <Search size={21} />
+            <span>找</span>
+          </button>
+        </div>
+      {homeAction === "record" && (
+        <QuickAddResource
+          id="home-record-panel"
+          onAdvancedRecord={onAdvancedRecord}
+          onChanged={onChanged}
+        />
+      )}
+      <HomeSpacesSection
+        key={initialSpaceId ?? "home"}
+        initialSpaces={data.spaces}
+        initialSpaceId={initialSpaceId}
+        loading={loading}
+        homeMap={data.homeMap}
+        onChanged={onChanged}
+        finderVisible={homeAction === "find"}
+      />
     </div>
   );
 }
@@ -262,7 +339,10 @@ function RecordView({
   receipt,
   aiConfigured,
   spaces,
+  initialSpaceId,
+  initialPhoto,
   onChanged,
+  onPhotoSubmitted,
 }: {
   text: string;
   onTextChange: (value: string) => void;
@@ -271,31 +351,52 @@ function RecordView({
   receipt: string | null;
   aiConfigured: boolean;
   spaces: SpaceSummary[];
+  initialSpaceId: string | null;
+  initialPhoto: File | null;
   onChanged: () => Promise<void>;
+  onPhotoSubmitted: () => void;
 }) {
-  const [photoOpen, setPhotoOpen] = useState(false);
-  const [photo, setPhoto] = useState<File | null>(null);
-  const [photoSpace, setPhotoSpace] = useState("");
+  const [photo, setPhoto] = useState<File | null>(initialPhoto);
+  const [datePhoto, setDatePhoto] = useState<File | null>(null);
+  const [photoSpace, setPhotoSpace] = useState(initialSpaceId ?? "");
   const [photoNote, setPhotoNote] = useState("");
   const [photoSubmitting, setPhotoSubmitting] = useState(false);
   const [photoReceipt, setPhotoReceipt] = useState<string | null>(null);
   const [photoSpaces, setPhotoSpaces] = useState<SpaceSummary[]>(spaces);
+  const photoPreview = useFilePreview(photo);
+  const datePhotoPreview = useFilePreview(datePhoto);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void fetch("/api/spaces", { cache: "no-store" })
         .then((response) => response.ok ? response.json() : Promise.reject(new Error("空间列表不可用")))
-        .then((payload: { spaces?: SpaceSummary[] }) => setPhotoSpaces(payload.spaces ?? spaces))
+        .then((payload: { spaces?: SpaceSummary[] }) => {
+          const nextSpaces = payload.spaces ?? spaces;
+          setPhotoSpaces(nextSpaces);
+          if (initialSpaceId && storageCellSpaces(nextSpaces).some((space) => space.id === initialSpaceId)) {
+            setPhotoSpace(initialSpaceId);
+          }
+        })
         .catch(() => undefined);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [spaces]);
+  }, [initialSpaceId, spaces]);
+
+  const selectablePhotoSpaces = useMemo(
+    () => storageCellSpaces(photoSpaces),
+    [photoSpaces],
+  );
 
   async function submitPhoto(event: FormEvent) {
     event.preventDefault();
-    if (!photo || photoSubmitting) return;
-    if (photo.size > 10 * 1024 * 1024) {
-      setPhotoReceipt("图片不能超过 10 MB");
+    if (!photo || !photoSpace || photoSubmitting) return;
+    const photoFiles = [photo, datePhoto].filter((file): file is File => Boolean(file));
+    if (photoFiles.some((file) => file.type && !["image/jpeg", "image/jpg", "image/png", "image/webp"].includes(file.type))) {
+      setPhotoReceipt("只支持 JPEG、PNG 或 WebP 图片；iPhone 直接拍摄会自动使用兼容格式");
+      return;
+    }
+    if (photoFiles.some((file) => file.size > 10 * 1024 * 1024)) {
+      setPhotoReceipt("每张图片不能超过 10 MB");
       return;
     }
     setPhotoSubmitting(true);
@@ -305,6 +406,7 @@ function RecordView({
       const context = [selectedSpace?.pathLabel || selectedSpace?.name, photoNote.trim()].filter(Boolean).join("；");
       const formData = new FormData();
       formData.set("image", photo);
+      if (datePhoto) formData.set("dateImage", datePhoto);
       if (context) formData.set("context", context);
       if (selectedSpace) formData.set("targetSpaceId", selectedSpace.id);
       const response = await fetch("/api/observations/image", { method: "POST", body: formData });
@@ -312,8 +414,10 @@ function RecordView({
       if (!response.ok) throw new Error(payload.error || "图片分析失败");
       setPhotoReceipt(payload.message || `已生成 ${payload.candidates?.length ?? 0} 条待确认候选`);
       setPhoto(null);
+      setDatePhoto(null);
       setPhotoNote("");
       await onChanged();
+      onPhotoSubmitted();
     } catch (error) {
       setPhotoReceipt(error instanceof Error ? error.message : "图片分析失败");
     } finally {
@@ -322,25 +426,42 @@ function RecordView({
   }
   return (
     <div className="content-stack record-view">
-      <section className="record-intro"><span className="sparkle-circle"><Sparkles size={24} /></span><h2>刚刚家里发生了什么？</h2><p>自然地说就好。系统会先理解，再请你确认，不会悄悄修改重要信息。</p></section>
-      <form className="record-form" onSubmit={onSubmit}>
-        <textarea aria-label="记录家庭变化" value={text} onChange={(event) => onTextChange(event.target.value)} placeholder="例如：我把备用电池放进客厅立柜第二层了" rows={5} autoFocus />
-        <div className="record-form-footer">
-          <span className={aiConfigured ? "ai-state ready" : "ai-state"}><span /> {aiConfigured ? "MiniMax 已配置" : "未配置 AI，将保存为待处理"}</span>
-          <button className="record-photo-button" type="button" onClick={() => setPhotoOpen((value) => !value)} aria-expanded={photoOpen}><Camera size={17} />照片</button>
-          <button className="send-button" type="submit" disabled={!text.trim() || submitting}>{submitting ? <LoaderCircle className="spin" size={18} /> : <Send size={18} />}记录</button>
+      <form className="photo-form food-photo-form" onSubmit={submitPhoto}>
+        <p className="photo-record-help">先拍商品正面；有日期喷码时再补一张特写。</p>
+        <div className="photo-step-grid">
+          <label className={photo ? "photo-picker selected" : "photo-picker"}>
+            <span className="photo-step-number">1</span><Camera size={24} />
+            {photoPreview && <Image className="photo-preview product" src={photoPreview} alt="商品正面预览" width={66} height={52} unoptimized />}
+            <span><strong>{photo ? "商品正面已拍好" : "拍商品正面"}</strong><small>{photo ? "点此可重拍" : "必拍 · 名称、品牌、规格与数量"}</small></span>
+            <input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onClick={(event) => { event.currentTarget.value = ""; }} onChange={(event) => setPhoto(event.target.files?.[0] ?? null)} />
+          </label>
+          <label className={datePhoto ? "photo-picker selected" : "photo-picker"}>
+            <span className="photo-step-number">2</span><CalendarClock size={24} />
+            {datePhotoPreview && <Image className="photo-preview date" src={datePhotoPreview} alt="日期喷码预览" width={66} height={52} unoptimized />}
+            <span><strong>{datePhoto ? "日期特写已拍好" : "拍日期喷码特写"}</strong><small>{datePhoto ? "点此可重拍" : "可选 · 生产日期、保质期、到期日与批号"}</small></span>
+            <input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onClick={(event) => { event.currentTarget.value = ""; }} onChange={(event) => setDatePhoto(event.target.files?.[0] ?? null)} />
+          </label>
         </div>
+        <label><span>放在哪个储物格</span><select required value={photoSpace} onChange={(event) => setPhotoSpace(event.target.value)}><option value="">请选择具体储物格</option>{selectablePhotoSpaces.map((space) => <option key={space.id} value={space.id}>{space.pathLabel || space.name}</option>)}</select></label>
+        <label><span>补充说明（可选）</span><input value={photoNote} maxLength={500} onChange={(event) => setPhotoNote(event.target.value)} placeholder="例如：这是刚买的一盒" /></label>
+        <p className="privacy-note"><ShieldCheck size={17} />AI 只生成待确认记录；生产日期和到期日会在确认页醒目显示，可修改后再入库。</p>
+        <button className="primary-action photo-submit" type="submit" disabled={!photo || !photoSpace || photoSubmitting}>{photoSubmitting ? <LoaderCircle className="spin" size={18} /> : <Sparkles size={18} />}{photoSubmitting ? "正在识别…" : "识别并去确认"}</button>
+        {photoReceipt && <div className="notice" role="status">{photoReceipt}</div>}
       </form>
-      {receipt && <div className="receipt" role="status"><Check size={18} /> {receipt}</div>}
-      {photoOpen && (
-        <form className="photo-form" onSubmit={submitPhoto}>
-          <label className="photo-picker"><Camera size={22} /><span><strong>{photo?.name || "拍照或选择图片"}</strong><small>JPEG、PNG、WebP，最大 10 MB</small></span><input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => setPhoto(event.target.files?.[0] ?? null)} /></label>
-          <label><span>盘点空间</span><select value={photoSpace} onChange={(event) => setPhotoSpace(event.target.value)}><option value="">暂不指定</option>{photoSpaces.map((space) => <option key={space.id} value={space.id}>{space.pathLabel || space.name}</option>)}</select></label>
-          <label><span>补充说明</span><input value={photoNote} maxLength={500} onChange={(event) => setPhotoNote(event.target.value)} placeholder="例如：客厅立柜第二层" /></label>
-          <button className="primary-action" type="submit" disabled={!photo || photoSubmitting}>{photoSubmitting ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}{photoSubmitting ? "识别中…" : "生成待确认候选"}</button>
-          {photoReceipt && <div className="notice" role="status">{photoReceipt}</div>}
-        </form>
-      )}
+
+      <details className="advanced-tools text-record-alternative">
+        <summary>也可以用一句话记录</summary>
+        <div className="text-record-alternative-body">
+          <form className="record-form" onSubmit={onSubmit}>
+            <textarea aria-label="记录家庭变化" value={text} onChange={(event) => onTextChange(event.target.value)} placeholder="例如：我把备用电池放进客厅立柜第二层了" rows={4} />
+            <div className="record-form-footer">
+              <span className={aiConfigured ? "ai-state ready" : "ai-state"}><span /> {aiConfigured ? "MiniMax 已配置" : "未配置 AI，将保存为待处理"}</span>
+              <button className="send-button" type="submit" disabled={!text.trim() || submitting}>{submitting ? <LoaderCircle className="spin" size={18} /> : <Send size={18} />}记录</button>
+            </div>
+          </form>
+          {receipt && <div className="receipt" role="status"><Check size={18} /> {receipt}</div>}
+        </div>
+      </details>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import {
   confirmationTasks,
   mediaAssetResourceLinks,
@@ -16,7 +16,12 @@ import {
 import { PHASE_ZERO_HOUSEHOLD_ID } from "@/lib/household";
 import { householdStructureLockQuery } from "@/lib/household-lock";
 import { deriveInventoryState } from "@/lib/inventory-state";
+import { calculateExpiryDate } from "@/lib/food-date";
 import { parsedObservationSchema, type ParsedObservation } from "@/lib/minimax";
+import {
+  resolveObservationStorageLocation,
+  storageCellSpaces,
+} from "@/lib/observation-location";
 import { snapshotResource, uniqueResourceMatch } from "@/lib/resource-actions";
 import {
   adjustBatchManagedTotal,
@@ -35,6 +40,52 @@ export class TaskApplicationError extends Error {
     super(message);
     this.name = "TaskApplicationError";
   }
+}
+
+type FoodBatchMetadata = {
+  producedAt?: Date | null;
+  expiresAt?: Date | null;
+  shelfLifeValue?: number | null;
+  shelfLifeUnit?: "day" | "month" | "year" | null;
+  storageCondition?: string | null;
+  openedShelfLifeDays?: number | null;
+  rawDateText?: string | null;
+  dateSource?: "explicit_expiry" | "produced_plus_shelf_life" | "ambiguous" | "none" | null;
+  acquiredAt?: Date | null;
+  openedAt?: Date | null;
+  batchLabel?: string | null;
+};
+
+function confirmedValue<T>(edited: T | undefined, extracted: T | undefined) {
+  return edited !== undefined ? edited : extracted;
+}
+
+function confirmedDate(edited: string | null | undefined, extracted: string | null | undefined) {
+  const value = confirmedValue(edited, extracted);
+  return value === undefined ? undefined : value === null ? null : new Date(value);
+}
+
+export function hasFoodBatchMetadata(metadata: FoodBatchMetadata) {
+  return metadata.producedAt != null
+    || metadata.expiresAt != null
+    || metadata.shelfLifeValue != null
+    || metadata.shelfLifeUnit != null
+    || metadata.storageCondition != null
+    || metadata.openedShelfLifeDays != null
+    || metadata.rawDateText != null
+    || (metadata.dateSource != null && metadata.dateSource !== "none")
+    || metadata.acquiredAt != null
+    || metadata.openedAt != null
+    || metadata.batchLabel != null;
+}
+
+export function observationEvidenceAssetIds(
+  extracted: Pick<ParsedObservation, "mediaAssetId" | "mediaAssetIds">,
+) {
+  return [...new Set([
+    ...(extracted.mediaAssetIds ?? []),
+    ...(extracted.mediaAssetId ? [extracted.mediaAssetId] : []),
+  ])];
 }
 
 function eventSummary(
@@ -135,106 +186,143 @@ export async function acceptConfirmationTask(taskId: string, edits: ObservationE
     const extractedResult = parsedObservationSchema.safeParse(observation.extractedData);
     if (!extractedResult.success) throw new TaskApplicationError("观测的结构化数据无效，请驳回后重新记录", 422);
     const extracted = extractedResult.data;
-    if (extracted.action === "unknown") throw new TaskApplicationError("无法应用未知操作，请驳回后重新记录", 422);
+    const confirmedAction = edits.action ?? extracted.action;
+    if (confirmedAction === "unknown") {
+      throw new TaskApplicationError("请选择这条记录要执行的操作", 422);
+    }
 
-    const scopedEdits = scopeObservationEdits(extracted.action, edits);
+    const scopedEdits = scopeObservationEdits(confirmedAction, edits);
     const requestedResourceId = scopedEdits.resourceId ?? extracted.resourceId;
     const requestedResourceName = scopedEdits.resourceName?.trim() || extracted.resourceName;
     if (!requestedResourceName && !requestedResourceId) throw new TaskApplicationError("请补充物品名称或选择现有物品", 422);
+    const brand = confirmedAction === "create"
+      ? confirmedValue(scopedEdits.brand, extracted.brand)
+      : undefined;
+    const sizeLabel = confirmedAction === "create"
+      ? confirmedValue(scopedEdits.sizeLabel, extracted.sizeLabel)
+      : undefined;
     const confirmedUnit = scopedEdits.unit?.trim() || (
-      ["create", "adjust_quantity", "add_quantity", "consume_quantity"].includes(extracted.action)
+      ["create", "adjust_quantity", "add_quantity", "consume_quantity"].includes(confirmedAction)
         ? extracted.unit
         : undefined
     );
-    const quantity = extracted.action === "create" || extracted.action === "adjust_quantity"
+    const quantity = confirmedAction === "create" || confirmedAction === "adjust_quantity"
       ? (scopedEdits.quantity ?? extracted.quantity)
       : undefined;
-    const quantityDelta = extracted.action === "add_quantity" || extracted.action === "consume_quantity"
+    const quantityDelta = confirmedAction === "add_quantity" || confirmedAction === "consume_quantity"
       ? (scopedEdits.quantityDelta ?? extracted.quantityDelta)
       : undefined;
-    const expiresAt = extracted.action === "create" || extracted.action === "set_expiry" || extracted.action === "add_quantity"
-      ? (scopedEdits.expiresAt !== undefined
-          ? (scopedEdits.expiresAt === null ? null : new Date(scopedEdits.expiresAt))
-          : (extracted.expiresAt ? new Date(extracted.expiresAt) : undefined))
+    let expiresAt = confirmedAction === "create" || confirmedAction === "set_expiry" || confirmedAction === "add_quantity"
+      ? confirmedDate(scopedEdits.expiresAt, extracted.expiresAt)
       : undefined;
-    const acquiredAt = extracted.action === "add_quantity"
-      ? (scopedEdits.acquiredAt !== undefined
-          ? (scopedEdits.acquiredAt === null ? null : new Date(scopedEdits.acquiredAt))
-          : (extracted.acquiredAt ? new Date(extracted.acquiredAt) : undefined))
+    const isBatchMetadataAction = confirmedAction === "create" || confirmedAction === "add_quantity";
+    const producedAt = isBatchMetadataAction
+      ? confirmedDate(scopedEdits.producedAt, extracted.producedAt)
       : undefined;
-    const openedAt = extracted.action === "add_quantity"
-      ? (scopedEdits.openedAt !== undefined
-          ? (scopedEdits.openedAt === null ? null : new Date(scopedEdits.openedAt))
-          : (extracted.openedAt ? new Date(extracted.openedAt) : undefined))
+    const shelfLifeValue = isBatchMetadataAction
+      ? confirmedValue(scopedEdits.shelfLifeValue, extracted.shelfLifeValue)
       : undefined;
-    if (extracted.action === "adjust_quantity" && quantity === null) {
+    const shelfLifeUnit = isBatchMetadataAction
+      ? confirmedValue(scopedEdits.shelfLifeUnit, extracted.shelfLifeUnit)
+      : undefined;
+    const storageCondition = isBatchMetadataAction
+      ? confirmedValue(scopedEdits.storageCondition, extracted.storageCondition)
+      : undefined;
+    const openedShelfLifeDays = isBatchMetadataAction
+      ? confirmedValue(scopedEdits.openedShelfLifeDays, extracted.openedShelfLifeDays)
+      : undefined;
+    const rawDateText = isBatchMetadataAction
+      ? confirmedValue(scopedEdits.rawDateText, extracted.rawDateText)
+      : undefined;
+    const dateSource = isBatchMetadataAction
+      ? confirmedValue(scopedEdits.dateSource, extracted.dateSource)
+      : undefined;
+    const acquiredAt = isBatchMetadataAction
+      ? confirmedDate(scopedEdits.acquiredAt, extracted.acquiredAt)
+      : undefined;
+    const openedAt = isBatchMetadataAction
+      ? confirmedDate(scopedEdits.openedAt, extracted.openedAt)
+      : undefined;
+    const batchLabel = isBatchMetadataAction
+      ? confirmedValue(scopedEdits.batchLabel, extracted.batchLabel)
+      : undefined;
+    if (
+      dateSource === "produced_plus_shelf_life"
+      && producedAt
+      && shelfLifeValue
+      && shelfLifeUnit
+    ) {
+      try {
+        expiresAt = calculateExpiryDate(producedAt, shelfLifeValue, shelfLifeUnit);
+      } catch (error) {
+        throw new TaskApplicationError(
+          error instanceof Error ? error.message : "无法根据生产日期与保质期计算到期日",
+          422,
+        );
+      }
+    }
+    if (confirmedAction === "adjust_quantity" && quantity === null) {
       throw new TaskApplicationError("请补充确认后的物品总数量", 422);
     }
     if (
-      (extracted.action === "add_quantity" || extracted.action === "consume_quantity")
+      (confirmedAction === "add_quantity" || confirmedAction === "consume_quantity")
       && (quantityDelta === null || quantityDelta === undefined)
     ) {
       throw new TaskApplicationError("请补充本次增加或消耗的数量", 422);
     }
-    if (extracted.action === "set_expiry" && expiresAt === undefined) {
+    if (confirmedAction === "set_expiry" && expiresAt === undefined) {
       throw new TaskApplicationError("请补充保质期，或明确清空现有保质期", 422);
-    }
-    if (
-      extracted.action === "move"
-      && scopedEdits.targetSpaceId === undefined
-      && !extracted.targetSpaceId
-      && !extracted.targetSpaceName
-    ) {
-      throw new TaskApplicationError("请选择目标空间，或明确将位置设为未知", 422);
     }
     const now = new Date();
 
-    let evidenceAsset: typeof mediaAssets.$inferSelect | undefined;
-    if (extracted.mediaAssetId) {
-      [evidenceAsset] = await tx.select().from(mediaAssets).where(and(
-        eq(mediaAssets.id, extracted.mediaAssetId),
+    const evidenceAssetIds = observationEvidenceAssetIds(extracted);
+    if (evidenceAssetIds.length > 2) {
+      throw new TaskApplicationError("该待确认任务引用了过多图片证据", 422);
+    }
+    const evidenceAssets = evidenceAssetIds.length > 0
+      ? await tx.select().from(mediaAssets).where(and(
+        inArray(mediaAssets.id, evidenceAssetIds),
         eq(mediaAssets.householdId, PHASE_ZERO_HOUSEHOLD_ID),
-      )).for("update").limit(1);
-      if (!evidenceAsset) throw new TaskApplicationError("该待确认任务的图片证据不存在", 422);
+      )).for("update")
+      : [];
+    if (evidenceAssets.length !== evidenceAssetIds.length) {
+      throw new TaskApplicationError("该待确认任务的图片证据不存在或不完整", 422);
     }
 
-    const isSpaceAction = extracted.action === "create" || extracted.action === "move";
+    const isSpaceAction = confirmedAction === "create" || confirmedAction === "move";
     const requestedTargetSpaceId = isSpaceAction
       ? (scopedEdits.targetSpaceId !== undefined ? scopedEdits.targetSpaceId : extracted.targetSpaceId)
       : undefined;
-    const hasExplicitTargetSpace = isSpaceAction && requestedTargetSpaceId !== undefined;
+    const hasExplicitTargetSpace = isSpaceAction && Boolean(requestedTargetSpaceId);
+    const activeSpaces = isSpaceAction
+      ? await tx
+        .select()
+        .from(spaces)
+        .where(and(
+          eq(spaces.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+          isNull(spaces.archivedAt),
+        ))
+      : [];
     let targetSpace: typeof spaces.$inferSelect | undefined;
     if (requestedTargetSpaceId) {
-      [targetSpace] = await tx
-        .select()
-        .from(spaces)
-        .where(and(
-          eq(spaces.id, requestedTargetSpaceId),
-          eq(spaces.householdId, PHASE_ZERO_HOUSEHOLD_ID),
-          isNull(spaces.archivedAt),
-        ))
-        .limit(1);
+      targetSpace = activeSpaces.find((space) => space.id === requestedTargetSpaceId);
       if (!targetSpace) throw new TaskApplicationError("目标空间不存在或已归档", 422);
-    } else if (isSpaceAction && !hasExplicitTargetSpace && extracted.targetSpaceName) {
-      const matchingSpaces = await tx
-        .select()
-        .from(spaces)
-        .where(and(
-          eq(spaces.householdId, PHASE_ZERO_HOUSEHOLD_ID),
-          isNull(spaces.archivedAt),
-          or(
-            eq(spaces.name, extracted.targetSpaceName),
-            eq(spaces.pathLabel, extracted.targetSpaceName),
-          ),
-        ))
-        .limit(2);
-      if (matchingSpaces.length > 1) {
+    } else if (isSpaceAction && extracted.targetSpaceName) {
+      const resolvedLocation = resolveObservationStorageLocation(
+        observation.rawText ?? "",
+        extracted.targetSpaceName,
+        activeSpaces,
+      );
+      if (resolvedLocation.ambiguousSpaceIds.length > 1) {
         throw new TaskApplicationError(`存在多个匹配“${extracted.targetSpaceName}”的空间，请明确选择完整位置`, 422);
       }
-      [targetSpace] = matchingSpaces;
+      targetSpace = resolvedLocation.space ?? undefined;
       if (!targetSpace) {
         throw new TaskApplicationError(`未找到空间“${extracted.targetSpaceName}”，请在确认时选择正确空间`, 422);
       }
+    }
+    if (targetSpace && !storageCellSpaces(activeSpaces).some((space) => space.id === targetSpace?.id)) {
+      throw new TaskApplicationError("请选择房间与家具下面的具体存放格", 422);
     }
 
     let existing: typeof resources.$inferSelect | undefined;
@@ -250,7 +338,7 @@ export async function acceptConfirmationTask(taskId: string, edits: ObservationE
         .for("update")
         .limit(1);
       if (!existing) throw new TaskApplicationError("所选物品不存在或已归档", 422);
-    } else if (extracted.action !== "create" && requestedResourceName) {
+    } else if (confirmedAction !== "create" && requestedResourceName) {
       const matches = await tx
         .select()
         .from(resources)
@@ -267,41 +355,103 @@ export async function acceptConfirmationTask(taskId: string, edits: ObservationE
       }
       existing = match.resource ?? undefined;
     }
-    if (!existing && extracted.action !== "create") {
+    if (!existing && confirmedAction !== "create") {
       throw new TaskApplicationError(`未找到物品“${requestedResourceName ?? "未知物品"}”，请明确选择现有物品`, 422);
+    }
+    if (confirmedAction === "move" && !targetSpace) {
+      throw new TaskApplicationError("请选择具体存放格后再确认移动", 422);
+    }
+    if (confirmedAction === "create" && !existing && !targetSpace) {
+      throw new TaskApplicationError("请选择具体存放格后再确认新增物品", 422);
     }
 
     const before = existing ? snapshotResource(existing) : null;
     let resource: typeof resources.$inferSelect;
     let inventoryOperation: Record<string, unknown> | null = null;
     let batchInventory: BatchInventorySnapshot | null = null;
+    const foodBatchMetadata: FoodBatchMetadata = {
+      producedAt,
+      expiresAt,
+      shelfLifeValue,
+      shelfLifeUnit,
+      storageCondition,
+      openedShelfLifeDays,
+      rawDateText,
+      dateSource,
+      acquiredAt,
+      openedAt,
+      batchLabel,
+    };
 
     if (!existing) {
       if (!requestedResourceName) throw new TaskApplicationError("请补充新物品名称", 422);
       const initialQuantity = quantity ?? 1;
+      const createInitialBatch = hasFoodBatchMetadata(foodBatchMetadata);
+      if (createInitialBatch && initialQuantity <= 0) {
+        throw new TaskApplicationError("食品批次的入库数量必须大于 0", 422);
+      }
       [resource] = await tx
         .insert(resources)
         .values({
           householdId: PHASE_ZERO_HOUSEHOLD_ID,
           currentSpaceId: targetSpace?.id ?? null,
           name: requestedResourceName,
+          brand: brand ?? null,
           quantity: initialQuantity,
           unit: confirmedUnit || "件",
           state: initialQuantity === 0 ? "depleted" : "normal",
           confidence: Math.round(extracted.confidence * 100),
           lastConfirmedAt: now,
           expiresAt: expiresAt ?? null,
+          sizeLabel: sizeLabel ?? null,
         })
         .returning();
-    } else if (extracted.action === "add_quantity") {
+      if (createInitialBatch) {
+        try {
+          const received = await receiveInventoryBatch(tx, resource, {
+            quantity: initialQuantity,
+            unit: confirmedUnit,
+            label: batchLabel ?? null,
+            producedAt,
+            shelfLifeValue,
+            shelfLifeUnit,
+            openedShelfLifeDays,
+            expiresAt,
+            acquiredAt,
+            openedAt,
+            storageCondition,
+            rawDateText,
+            dateSource,
+            replaceUnbatchedQuantity: true,
+          }, "ai-confirmed");
+          resource = received.resource;
+          batchInventory = received.batchInventory;
+          inventoryOperation = {
+            kind: "batch_received",
+            batch: snapshotBatch(received.batch),
+            migratedInitialBatch: null,
+          };
+        } catch (error) {
+          if (error instanceof InventoryBatchError) throw new TaskApplicationError(error.message, error.status);
+          throw error;
+        }
+      }
+    } else if (confirmedAction === "add_quantity") {
       try {
         const received = await receiveInventoryBatch(tx, existing, {
           quantity: quantityDelta!,
           unit: confirmedUnit,
-          label: scopedEdits.batchLabel ?? extracted.batchLabel ?? null,
+          label: batchLabel ?? null,
+          producedAt,
+          shelfLifeValue,
+          shelfLifeUnit,
+          openedShelfLifeDays,
           expiresAt,
           acquiredAt,
           openedAt,
+          storageCondition,
+          rawDateText,
+          dateSource,
         }, "ai-confirmed");
         resource = received.resource;
         batchInventory = received.batchInventory;
@@ -314,7 +464,7 @@ export async function acceptConfirmationTask(taskId: string, edits: ObservationE
         if (error instanceof InventoryBatchError) throw new TaskApplicationError(error.message, error.status);
         throw error;
       }
-    } else if (extracted.action === "consume_quantity") {
+    } else if (confirmedAction === "consume_quantity") {
       try {
         const consumed = await consumeInventoryBatches(tx, existing, {
           quantity: quantityDelta!,
@@ -333,7 +483,7 @@ export async function acceptConfirmationTask(taskId: string, edits: ObservationE
         if (error instanceof InventoryBatchError) throw new TaskApplicationError(error.message, error.status);
         throw error;
       }
-    } else if (extracted.action === "adjust_quantity" && existing.batchTracked) {
+    } else if (confirmedAction === "adjust_quantity" && existing.batchTracked) {
       try {
         const adjusted = await adjustBatchManagedTotal(tx, existing, quantity!, confirmedUnit, "ai-confirmed");
         resource = adjusted.resource;
@@ -343,7 +493,7 @@ export async function acceptConfirmationTask(taskId: string, edits: ObservationE
         if (error instanceof InventoryBatchError) throw new TaskApplicationError(error.message, error.status);
         throw error;
       }
-    } else if (extracted.action === "set_expiry" && existing.batchTracked) {
+    } else if (confirmedAction === "set_expiry" && existing.batchTracked) {
       try {
         const updated = await setOnlyActiveBatchExpiry(tx, existing, expiresAt ?? null);
         resource = updated.resource;
@@ -364,6 +514,12 @@ export async function acceptConfirmationTask(taskId: string, edits: ObservationE
         lastConfirmedAt: now,
         updatedAt: now,
       };
+      if (confirmedAction === "create") {
+        if (scopedEdits.brand !== undefined) values.brand = brand ?? null;
+        else if (!existing.brand && brand) values.brand = brand;
+        if (scopedEdits.sizeLabel !== undefined) values.sizeLabel = sizeLabel ?? null;
+        else if (!existing.sizeLabel && sizeLabel) values.sizeLabel = sizeLabel;
+      }
       if (confirmedUnit) values.unit = confirmedUnit;
       if (isSpaceAction && hasExplicitTargetSpace) values.currentSpaceId = targetSpace?.id ?? null;
       else if (targetSpace) values.currentSpaceId = targetSpace.id;
@@ -381,14 +537,17 @@ export async function acceptConfirmationTask(taskId: string, edits: ObservationE
     }
 
     const after = snapshotResource(resource);
-    if (evidenceAsset) {
+    for (const evidenceAsset of evidenceAssets) {
       await tx.insert(mediaAssetResourceLinks).values({
         householdId: PHASE_ZERO_HOUSEHOLD_ID,
         mediaAssetId: evidenceAsset.id,
         resourceId: resource.id,
       }).onConflictDoNothing();
       await tx.update(mediaAssets).set({ resourceId: resource.id })
-        .where(eq(mediaAssets.id, evidenceAsset.id));
+        .where(and(
+          eq(mediaAssets.id, evidenceAsset.id),
+          eq(mediaAssets.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+        ));
     }
     const [event] = await tx
       .insert(resourceEvents)
@@ -396,10 +555,10 @@ export async function acceptConfirmationTask(taskId: string, edits: ObservationE
         householdId: PHASE_ZERO_HOUSEHOLD_ID,
         resourceId: resource.id,
         observationId: observation.id,
-        eventType: eventType(extracted.action, before !== null, inventoryOperation),
-        summary: eventSummary(extracted.action, resource.name, targetSpace?.pathLabel, before !== null),
+        eventType: eventType(confirmedAction, before !== null, inventoryOperation),
+        summary: eventSummary(confirmedAction, resource.name, targetSpace?.pathLabel, before !== null),
         payload: {
-          action: extracted.action,
+          action: confirmedAction,
           before,
           after,
           edits: scopedEdits,

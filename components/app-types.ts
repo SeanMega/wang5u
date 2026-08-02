@@ -13,6 +13,9 @@ export type SpaceSummary = {
   floorKey?: FloorKey | null;
   mapX?: number | null;
   mapY?: number | null;
+  layoutColumns?: number | null;
+  layoutOrder?: number | null;
+  layoutSpan?: number | null;
 };
 
 export type ResourceItem = {
@@ -21,6 +24,7 @@ export type ResourceItem = {
   spaceName?: string | null;
   pathLabel?: string | null;
   name: string;
+  brand?: string | null;
   category: string | null;
   quantity: number;
   unit: string;
@@ -95,6 +99,17 @@ export type ParsedObservation = {
   needsConfirmation: boolean;
   explanation: string;
   mediaAssetId?: string;
+  mediaAssetIds?: string[];
+  brand?: string | null;
+  sizeLabel?: string | null;
+  producedAt?: string | null;
+  shelfLifeValue?: number | null;
+  shelfLifeUnit?: "day" | "month" | "year" | null;
+  storageCondition?: string | null;
+  openedShelfLifeDays?: number | null;
+  rawDateText?: string | null;
+  dateSource?: "explicit_expiry" | "produced_plus_shelf_life" | "ambiguous" | "none" | null;
+  ambiguities?: string[] | null;
 };
 
 export type ConfirmationTask = {
@@ -136,17 +151,28 @@ export type InsightsData = {
     id: string;
     name: string;
     score: number;
+    recommendation: "sell" | "donate" | "recycle";
     reason: string;
     factors: string[];
+    factorDetails: Array<{
+      key: string;
+      label: string;
+      weight: number;
+      value: number | string | null;
+    }>;
     estimatedValueCents?: number | null;
+    currency: string;
     pathLabel?: string | null;
   }>;
   storageSuggestions: Array<{
     id: string;
+    type: "unlocated" | "expiry_storage" | "category_consolidation" | "bulky_low_use";
     title: string;
     reason: string;
-    resourceIds?: string[];
-    targetSpaceId?: string | null;
+    factors: string[];
+    resourceIds: string[];
+    targetSpaceId: string | null;
+    targetSpaceName: string | null;
   }>;
 };
 
@@ -156,6 +182,9 @@ export type SearchResult = {
   title: string;
   subtitle?: string | null;
   pathLabel?: string | null;
+  spaceId?: string | null;
+  state?: string | null;
+  parentId?: string | null;
   quantity?: number;
   unit?: string;
   expiresAt?: string | null;

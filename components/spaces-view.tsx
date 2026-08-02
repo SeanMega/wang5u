@@ -3,14 +3,14 @@
 import {
   Archive,
   Box,
-  ChevronLeft,
-  CirclePlus,
-  DoorOpen,
+  ChevronDown,
+  ChevronRight,
   Edit3,
   LoaderCircle,
   MapPin,
   Minus,
   PackageCheck,
+  PackagePlus,
   Plus,
   RotateCcw,
   Save,
@@ -19,12 +19,24 @@ import {
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { AppDialog } from "@/components/app-dialog";
 import type { ResourceItem, SearchResult, SpaceSummary } from "@/components/app-types";
+import { FurnitureStorageView } from "@/components/furniture-storage-view";
+import {
+  defaultStorageCellForFurniture,
+  parentSpaceCandidates,
+  spaceTreeLevel,
+  storageCellsForFurniture,
+  subtreeResourceCounts,
+  type SpaceTreeLevel,
+} from "@/lib/space-hierarchy";
+import { resolveSpaceRevealState } from "@/lib/space-reveal";
 
 type SpacesViewProps = {
   initialSpaces: SpaceSummary[];
   initialSpaceId?: string | null;
   loading: boolean;
   onChanged: () => Promise<void>;
+  onTargetChange?: (spaceId: string | null) => void;
+  compact?: boolean;
 };
 
 type SpaceDetail = SpaceSummary & {
@@ -122,6 +134,9 @@ const kindLabels: Record<string, string> = {
   other: "其他",
 };
 
+const furnitureKinds = new Set(["cabinet", "refrigerator", "box", "other"]);
+const cellKinds = new Set(["drawer", "shelf", "box", "freezer", "other"]);
+
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
     cache: "no-store",
@@ -188,11 +203,15 @@ function inventoryDraftMatchesResource(draft: ResourceDraft, resource: ResourceI
     && draft.expiresAt === toDateInput(resource.expiresAt);
 }
 
-export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onChanged }: SpacesViewProps) {
+export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onChanged, onTargetChange, compact = false }: SpacesViewProps) {
   const [spaces, setSpaces] = useState<SpaceSummary[]>(initialSpaces);
   const [resources, setResources] = useState<ResourceItem[]>([]);
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(initialSpaceId);
   const [selectedSpace, setSelectedSpace] = useState<SpaceDetail | null>(null);
+  const [expandedRoomId, setExpandedRoomId] = useState<string | null>(null);
+  const [expandedFurnitureId, setExpandedFurnitureId] = useState<string | null>(null);
+  const [expandedCellId, setExpandedCellId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [busy, setBusy] = useState(false);
@@ -200,6 +219,7 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
   const [spaceDialog, setSpaceDialog] = useState<"create" | "edit" | null>(null);
   const [spaceDraft, setSpaceDraft] = useState({ name: "", kind: "cabinet", parentId: "" });
   const [resourceDialog, setResourceDialog] = useState(false);
+  const [resourceFurnitureId, setResourceFurnitureId] = useState<string | null>(null);
   const [archiveDialog, setArchiveDialog] = useState(false);
   const [archivedResources, setArchivedResources] = useState<ResourceItem[]>([]);
   const [editingResource, setEditingResource] = useState<ResourceItem | null>(null);
@@ -219,16 +239,14 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
     setSpaces(payload.spaces);
   }, []);
 
-  const loadResources = useCallback(async (spaceId?: string | null) => {
-    const url = spaceId ? `/api/resources?spaceId=${encodeURIComponent(spaceId)}` : "/api/resources";
-    const payload = await api<{ resources: ResourceItem[] }>(url);
+  const loadResources = useCallback(async () => {
+    const payload = await api<{ resources: ResourceItem[] }>("/api/resources?limit=500");
     setResources(payload.resources);
   }, []);
 
   const loadSpace = useCallback(async (id: string) => {
     const payload = await api<{ space: SpaceDetail }>(`/api/spaces/${id}`);
     setSelectedSpace(payload.space);
-    setResources(payload.space.resources ?? []);
   }, []);
 
   const loadBatchInventory = useCallback(async (resourceId: string) => {
@@ -252,18 +270,21 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
   }, []);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void loadSpaces().catch((error: Error) => setMessage(error.message)), 0);
-    return () => window.clearTimeout(timer);
-  }, [loadSpaces]);
-
-  useEffect(() => {
     const timer = window.setTimeout(() => {
-      void loadResources(selectedSpaceId).catch((error: Error) => setMessage(error.message));
-      if (selectedSpaceId) void loadSpace(selectedSpaceId).catch((error: Error) => setMessage(error.message));
-      else setSelectedSpace(null);
+      void Promise.all([loadSpaces(), loadResources()])
+        .catch((error: Error) => setMessage(error.message))
+        .finally(() => setCatalogLoaded(true));
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [loadResources, loadSpace, selectedSpaceId]);
+  }, [loadResources, loadSpaces]);
+
+  useEffect(() => {
+    if (!selectedSpaceId) return;
+    const timer = window.setTimeout(() => {
+      void loadSpace(selectedSpaceId).catch((error: Error) => setMessage(error.message));
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadSpace, selectedSpaceId]);
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -286,10 +307,61 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
     };
   }, [query]);
 
-  const visibleSpaces = useMemo(() => {
-    if (!selectedSpaceId) return spaces.filter((space) => !space.parentId);
-    return spaces.filter((space) => space.parentId === selectedSpaceId);
-  }, [selectedSpaceId, spaces]);
+  const childrenByParent = useMemo(() => {
+    const result = new Map<string | null, SpaceSummary[]>();
+    for (const space of spaces) {
+      const parentId = space.parentId ?? null;
+      result.set(parentId, [...(result.get(parentId) ?? []), space]);
+    }
+    return result;
+  }, [spaces]);
+
+  const resourcesBySpace = useMemo(() => {
+    const result = new Map<string | null, ResourceItem[]>();
+    for (const resource of resources) {
+      result.set(resource.currentSpaceId, [...(result.get(resource.currentSpaceId) ?? []), resource]);
+    }
+    return result;
+  }, [resources]);
+
+  const resourceCountsBySubtree = useMemo(
+    () => subtreeResourceCounts(spaces, resources),
+    [resources, spaces],
+  );
+
+  const roomSpaces = useMemo(
+    () => {
+      const preferredOrder = ["客厅", "厨房", "楼下卧室", "二楼卧室", "待整理"];
+      return [...(childrenByParent.get(null) ?? [])]
+        .filter((space) => space.kind === "room")
+        .sort((left, right) => {
+          const leftIndex = preferredOrder.indexOf(left.name);
+          const rightIndex = preferredOrder.indexOf(right.name);
+          if (leftIndex >= 0 || rightIndex >= 0) {
+            return (leftIndex < 0 ? preferredOrder.length : leftIndex) - (rightIndex < 0 ? preferredOrder.length : rightIndex);
+          }
+          return left.name.localeCompare(right.name, "zh-CN");
+        });
+    },
+    [childrenByParent],
+  );
+  const focusedReveal = compact && selectedSpaceId
+    ? resolveSpaceRevealState(selectedSpaceId, spaces)
+    : null;
+  const focusedFurniture = focusedReveal?.furnitureId
+    ? spaces.find((space) => space.id === focusedReveal.furnitureId) ?? null
+    : null;
+  const focusedRoom = focusedReveal?.roomId
+    ? spaces.find((space) => space.id === focusedReveal.roomId) ?? null
+    : null;
+  const focusedCells = useMemo(
+    () => focusedFurniture ? childrenByParent.get(focusedFurniture.id) ?? [] : [],
+    [childrenByParent, focusedFurniture],
+  );
+  const focusedResources = useMemo(() => {
+    const cellIds = new Set(focusedCells.map((cell) => cell.id));
+    return resources.filter((resource) => resource.currentSpaceId && cellIds.has(resource.currentSpaceId));
+  }, [focusedCells, resources]);
 
   const currentBatches = useMemo(
     () => batchInventory?.batches.filter((batch) => !batch.archivedAt) ?? [],
@@ -305,18 +377,56 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
   );
 
   async function refreshAll() {
-    await Promise.all([loadSpaces(), loadResources(selectedSpaceId), onChanged()]);
+    await Promise.all([loadSpaces(), loadResources(), onChanged()]);
     if (selectedSpaceId) await loadSpace(selectedSpaceId);
   }
 
-  function openCreateSpace() {
-    setSpaceDraft({ name: "", kind: "cabinet", parentId: selectedSpaceId ?? "" });
+  function revealSpace(spaceId: string) {
+    const reveal = resolveSpaceRevealState(spaceId, spaces);
+    setExpandedRoomId(reveal.roomId);
+    setExpandedFurnitureId(reveal.furnitureId);
+    setExpandedCellId(reveal.cellId);
+    setSelectedSpaceId(spaceId);
+    if (compact && reveal.furnitureId) onTargetChange?.(reveal.furnitureId);
+  }
+
+  function closeFocusedFurniture() {
+    setSelectedSpaceId(focusedRoom?.id ?? null);
+    setExpandedFurnitureId(null);
+    setExpandedCellId(null);
+    setSelectedSpace(null);
+    onTargetChange?.(null);
+  }
+
+  useEffect(() => {
+    if (!initialSpaceId || !spaces.some((space) => space.id === initialSpaceId)) return;
+    const reveal = resolveSpaceRevealState(initialSpaceId, spaces);
+    const timer = window.setTimeout(() => {
+      setExpandedRoomId(reveal.roomId);
+      setExpandedFurnitureId(reveal.furnitureId);
+      setExpandedCellId(reveal.cellId);
+      setSelectedSpaceId(initialSpaceId);
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          const target = document.getElementById(`space-tree-${initialSpaceId}`);
+          target?.scrollIntoView({ behavior: "smooth", block: "center" });
+          target?.focus({ preventScroll: true });
+        });
+      });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [initialSpaceId, spaces]);
+
+  function openCreateSpace(parentId: string | null = null, level: SpaceTreeLevel = "room") {
+    const defaultKind = level === "room" ? "room" : level === "furniture" ? "cabinet" : "shelf";
+    setSpaceDraft({ name: "", kind: defaultKind, parentId: parentId ?? "" });
     setSpaceDialog("create");
   }
 
-  function openEditSpace() {
-    if (!selectedSpace) return;
-    setSpaceDraft({ name: selectedSpace.name, kind: selectedSpace.kind, parentId: selectedSpace.parentId ?? "" });
+  function openEditSpace(space: SpaceSummary) {
+    setSelectedSpaceId(space.id);
+    setSelectedSpace(space);
+    setSpaceDraft({ name: space.name, kind: space.kind, parentId: space.parentId ?? "" });
     setSpaceDialog("edit");
   }
 
@@ -353,7 +463,19 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
     setBusy(true);
     try {
       await api(`/api/spaces/${selectedSpaceId}`, { method: "DELETE" });
+      if (expandedCellId === selectedSpaceId) setExpandedCellId(null);
+      if (expandedFurnitureId === selectedSpaceId) {
+        setExpandedFurnitureId(null);
+        setExpandedCellId(null);
+      }
+      if (expandedRoomId === selectedSpaceId) {
+        setExpandedRoomId(null);
+        setExpandedFurnitureId(null);
+        setExpandedCellId(null);
+      }
       setSelectedSpaceId(null);
+      setSelectedSpace(null);
+      setSpaceDialog(null);
       setMessage("空间已归档");
       await refreshAll();
     } catch (error) {
@@ -363,9 +485,11 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
     }
   }
 
-  function openCreateResource() {
+  function openCreateResource(spaceId = expandedCellId) {
     setEditingResource(null);
-    setResourceDraft({ ...emptyResource, currentSpaceId: selectedSpaceId ?? spaces[0]?.id ?? "" });
+    setResourceFurnitureId(null);
+    const defaultCell = spaces.find((space) => spaceTreeLevel(space, spaces) === "cell");
+    setResourceDraft({ ...emptyResource, currentSpaceId: spaceId ?? defaultCell?.id ?? "" });
     setBatchInventory(null);
     setBatchMode(null);
     setBatchMessage(null);
@@ -373,11 +497,37 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
     setResourceDialog(true);
   }
 
+  function openCreateResourceForFurniture(furnitureId: string) {
+    const furnitureCells = storageCellsForFurniture(furnitureId, spaces);
+    if (furnitureCells.length === 0) {
+      const furniture = spaces.find((space) => space.id === furnitureId);
+      setMessage(`请先为${furniture?.name || "这个家具"}添加格子`);
+      return;
+    }
+    setEditingResource(null);
+    setResourceFurnitureId(furnitureId);
+    setResourceDraft({
+      ...emptyResource,
+      currentSpaceId: defaultStorageCellForFurniture(furnitureId, expandedCellId, spaces) ?? "",
+    });
+    setBatchInventory(null);
+    setBatchMode(null);
+    setBatchMessage(null);
+    setBatchError(null);
+    setResourceDialog(true);
+  }
+
+  function closeResourceDialog() {
+    setResourceDialog(false);
+    setResourceFurnitureId(null);
+  }
+
   async function openEditResource(resourceOrId: ResourceItem | string) {
     try {
       const resourceId = typeof resourceOrId === "string" ? resourceOrId : resourceOrId.id;
       const resource = (await api<{ resource: ResourceItem }>(`/api/resources/${resourceId}`)).resource;
       setEditingResource(resource);
+      setResourceFurnitureId(null);
       setResourceDraft(resourceToDraft(resource));
       setBatchInventory(null);
       setBatchMode(null);
@@ -435,9 +585,12 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
           method: "POST",
           body: JSON.stringify({ ...resourcePayload(), currentSpaceId: resourceDraft.currentSpaceId }),
         });
-        setMessage("物品已加入家庭资源");
+        const targetSpace = spaces.find((space) => space.id === resourceDraft.currentSpaceId);
+        setMessage(resourceFurnitureId
+          ? `已将“${resourceDraft.name.trim()}”放入${targetSpace?.pathLabel || targetSpace?.name || "所选格子"}`
+          : "物品已加入家庭资源");
       }
-      setResourceDialog(false);
+      closeResourceDialog();
       await refreshAll();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "保存物品失败");
@@ -709,24 +862,60 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
     );
   }
 
+  const spaceDialogLevel: SpaceTreeLevel = spaceDialog === "edit" && selectedSpace
+    ? spaceTreeLevel(selectedSpace, spaces)
+    : !spaceDraft.parentId
+      ? "room"
+      : spaceTreeLevel(spaces.find((space) => space.id === spaceDraft.parentId) ?? {
+        id: "",
+        name: "",
+        kind: "room",
+        resourceCount: 0,
+      }, spaces) === "room"
+        ? "furniture"
+        : "cell";
+  const spaceDialogLabel = spaceDialogLevel === "room" ? "房间" : spaceDialogLevel === "furniture" ? "家具" : "格子";
+  const allowedParentSpaces = parentSpaceCandidates(
+    spaceDialogLevel,
+    spaces,
+    spaceDialog === "edit" ? selectedSpaceId : null,
+  );
+  const allowedKinds = Object.entries(kindLabels).filter(([kind]) => {
+    if (spaceDialogLevel === "room") return kind === "room";
+    if (spaceDialogLevel === "furniture") return furnitureKinds.has(kind);
+    return cellKinds.has(kind);
+  });
+  const resourceTargetFurniture = resourceFurnitureId
+    ? spaces.find((space) => space.id === resourceFurnitureId) ?? null
+    : null;
+  const resourceSpaceOptions = resourceFurnitureId
+    ? storageCellsForFurniture(resourceFurnitureId, spaces)
+    : spaces.filter((space) => spaceTreeLevel(space, spaces) === "cell");
+  const compactResourceCreate = compact && !editingResource && Boolean(resourceTargetFurniture);
+  const resourceSubmitDisabled = busy || (compactResourceCreate && (
+    !resourceDraft.name.trim() || !resourceDraft.currentSpaceId
+  ));
+
   return (
-    <div className="content-stack">
-      <label className="search-box interactive">
-        <Search size={20} />
-        <input
-          value={query}
-          onChange={(event) => {
-            setQuery(event.target.value);
-            if (!event.target.value.trim()) setSearchResults([]);
-          }}
-          placeholder="搜索物品、空间或标签"
-          aria-label="搜索家庭资源"
-        />
-      </label>
+    <div className={compact ? "content-stack compact-space-management" : "content-stack"}>
+      {!compact && (
+        <label className="search-box interactive">
+          <Search size={20} />
+          <input
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              if (!event.target.value.trim()) setSearchResults([]);
+            }}
+            placeholder="搜索物品、空间或标签"
+            aria-label="搜索家庭资源"
+          />
+        </label>
+      )}
 
       {message && <div className="notice" role="status">{message}</div>}
 
-      {query.trim() ? (
+      {!compact && query.trim() ? (
         <section>
           <div className="section-heading">
             <h2>搜索结果</h2>
@@ -740,7 +929,15 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
                 type="button"
                 className="result-row"
                 key={`${result.type}-${result.id}`}
-                onClick={() => result.type === "space" ? setSelectedSpaceId(result.id) : void openEditResource(result.id)}
+                onClick={() => {
+                  if (result.type === "space") {
+                    revealSpace(result.id);
+                    setQuery("");
+                    setSearchResults([]);
+                  } else {
+                    void openEditResource(result.id);
+                  }
+                }}
               >
                 <span className="activity-icon">{result.type === "space" ? <MapPin size={17} /> : <Box size={17} />}</span>
                 <span><strong>{result.title}</strong><small>{result.pathLabel || result.subtitle || "家庭资源"}</small></span>
@@ -749,88 +946,217 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
             ))}
           </div>
         </section>
+      ) : compact && initialSpaceId && !catalogLoaded ? (
+        <div className="center-state compact-space-loading" role="status">
+          <LoaderCircle className="spin" />
+          <p>正在打开家具…</p>
+        </div>
+      ) : compact && initialSpaceId && !focusedFurniture ? (
+        <div className="empty-state compact-space-missing">
+          <Box size={22} />
+          <h2>这个家具已不存在</h2>
+          <button className="ghost-button" type="button" onClick={() => onTargetChange?.(null)}>收起</button>
+        </div>
+      ) : compact && focusedFurniture ? (
+        <FurnitureStorageView
+          key={focusedFurniture.id}
+          furniture={focusedFurniture}
+          room={focusedRoom}
+          cells={focusedCells}
+          resources={focusedResources}
+          busy={busy}
+          onBack={closeFocusedFurniture}
+          onChanged={refreshAll}
+          onEditFurniture={() => openEditSpace(focusedFurniture)}
+          onEditCell={openEditSpace}
+          onAddCell={() => openCreateSpace(focusedFurniture.id, "cell")}
+          onAddResource={(cellId) => cellId
+            ? openCreateResource(cellId)
+            : openCreateResourceForFurniture(focusedFurniture.id)}
+          onOpenResource={(resource) => void openEditResource(resource)}
+          onConsumeOne={(resource) => void consumeOne(resource)}
+        />
       ) : (
         <>
-          <section>
+          <section className="space-tree-section">
             <div className="section-heading">
               <div>
-                {selectedSpaceId && (
-                  <button type="button" className="back-button" onClick={() => setSelectedSpaceId(selectedSpace?.parentId ?? null)}>
-                    <ChevronLeft size={16} /> 上一级
-                  </button>
-                )}
-                <h2>{selectedSpace?.name ?? "家庭空间"}</h2>
-                {selectedSpace?.pathLabel && <p className="path-label">{selectedSpace.pathLabel}</p>}
+                <p className="eyebrow">{compact ? "房间 · 家具 · 格子" : "空间层级"}</p>
+                <h2>{compact ? "空间结构" : "家中空间"}</h2>
               </div>
-              <span className="muted">{resources.length} 件直属物品</span>
+              <button className="text-button space-create-room" type="button" onClick={() => openCreateSpace(null, "room")}><Plus size={17} /> 新增房间</button>
             </div>
 
             {loading ? <LoaderCircle className="spin" /> : (
-              <div className="space-list">
-                {visibleSpaces.map((space) => (
-                  <button type="button" className="space-card clickable" key={space.id} onClick={() => setSelectedSpaceId(space.id)}>
-                    <span className="space-card-icon"><Box size={22} strokeWidth={1.7} /></span>
-                    <span className="space-card-copy"><strong>{space.name}</strong><small>{space.resourceCount} 件物品 · {space.childCount ?? 0} 个子空间</small></span>
-                    <span className="space-card-enter" aria-hidden="true"><DoorOpen size={17} /><em>进入</em></span>
-                  </button>
-                ))}
-                {visibleSpaces.length === 0 && <div className="empty-inline">这里还没有子空间。</div>}
+              <div className="space-tree">
+                {roomSpaces.map((room) => {
+                  const roomOpen = expandedRoomId === room.id;
+                  const furnitureSpaces = childrenByParent.get(room.id) ?? [];
+                  return (
+                    <article className={roomOpen ? "space-tree-node room open" : "space-tree-node room"} key={room.id}>
+                      <div className="space-tree-row">
+                        <button
+                          type="button"
+                          className="space-tree-toggle"
+                          id={`space-tree-${room.id}`}
+                          data-space-id={room.id}
+                          aria-expanded={roomOpen}
+                          onClick={() => {
+                            if (roomOpen) {
+                              setExpandedRoomId(null);
+                              setExpandedFurnitureId(null);
+                              setExpandedCellId(null);
+                              setSelectedSpaceId(null);
+                            } else {
+                              setExpandedRoomId(room.id);
+                              setExpandedFurnitureId(null);
+                              setExpandedCellId(null);
+                              setSelectedSpaceId(room.id);
+                            }
+                          }}
+                        >
+                          <span className="space-tree-icon room"><MapPin size={19} /></span>
+                          <span className="space-tree-copy"><strong>{room.name}</strong><small>{resourceCountsBySubtree.get(room.id) ?? 0} 件物品</small></span>
+                          {roomOpen ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+                        </button>
+                        <button type="button" className="space-tree-edit" aria-label={`编辑${room.name}`} onClick={() => openEditSpace(room)}><Edit3 size={15} /></button>
+                      </div>
+
+                      {roomOpen && (
+                        <div className="space-tree-children furniture-list">
+                          {furnitureSpaces.map((furniture) => {
+                            const furnitureOpen = expandedFurnitureId === furniture.id;
+                            const cells = childrenByParent.get(furniture.id) ?? [];
+                            return (
+                              <article className={furnitureOpen ? "space-tree-node furniture open" : "space-tree-node furniture"} key={furniture.id}>
+                                <div className="space-tree-row">
+                                  <button
+                                    type="button"
+                                    className="space-tree-toggle"
+                                    id={`space-tree-${furniture.id}`}
+                                    data-space-id={furniture.id}
+                                    aria-expanded={furnitureOpen}
+                                    onClick={() => {
+                                      setSelectedSpaceId(furniture.id);
+                                      setExpandedFurnitureId(compact ? furniture.id : furnitureOpen ? null : furniture.id);
+                                      setExpandedCellId(null);
+                                      if (compact) onTargetChange?.(furniture.id);
+                                    }}
+                                  >
+                                    <span className="space-tree-icon"><Box size={18} /></span>
+                                    <span className="space-tree-copy"><strong>{furniture.name}</strong><small>{resourceCountsBySubtree.get(furniture.id) ?? 0} 件物品</small></span>
+                                    {furnitureOpen ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
+                                  </button>
+                                  <button type="button" className="space-tree-edit" aria-label={`编辑${furniture.name}`} onClick={() => openEditSpace(furniture)}><Edit3 size={14} /></button>
+                                </div>
+
+                                {furnitureOpen && (
+                                  <div className="space-tree-children cell-list">
+                                    {cells.map((cell) => {
+                                      const cellOpen = expandedCellId === cell.id;
+                                      const cellResources = resourcesBySpace.get(cell.id) ?? [];
+                                      const cellSelected = selectedSpaceId === cell.id;
+                                      return (
+                                        <article className={cellOpen || cellSelected ? "space-tree-node cell open" : "space-tree-node cell"} key={cell.id}>
+                                          <div className="space-tree-row">
+                                            <button
+                                              type="button"
+                                              className="space-tree-toggle"
+                                              id={`space-tree-${cell.id}`}
+                                              data-space-id={cell.id}
+                                              aria-expanded={compact ? undefined : cellOpen}
+                                              aria-current={compact && cellSelected ? "location" : undefined}
+                                              onClick={() => {
+                                                setSelectedSpaceId(cell.id);
+                                                setExpandedCellId(compact ? cell.id : cellOpen ? null : cell.id);
+                                              }}
+                                            >
+                                              <span className="space-tree-icon cell"><PackageCheck size={17} /></span>
+                                              <span className="space-tree-copy"><strong>{cell.name}</strong><small>{cellResources.length} 件物品</small></span>
+                                              {compact
+                                                ? <span className="space-leaf-label">格子</span>
+                                                : cellOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                                            </button>
+                                            <button type="button" className="space-tree-edit" aria-label={`编辑${cell.name}`} onClick={() => openEditSpace(cell)}><Edit3 size={13} /></button>
+                                          </div>
+
+                                          {!compact && cellOpen && (
+                                            <div className="cell-resource-panel">
+                                              <div className="resource-list compact">
+                                                {cellResources.map((resource) => (
+                                                  <article className="resource-card" key={resource.id}>
+                                                    <button type="button" className="resource-main" onClick={() => void openEditResource(resource)}>
+                                                      <span><strong>{resource.name}</strong><small>{resource.quantity} {resource.unit} · {resource.category || "未分类"}</small></span>
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      className="chip-button"
+                                                      onClick={() => void consumeOne(resource)}
+                                                      disabled={busy || resource.quantity <= 0}
+                                                      aria-label={`使用一${resource.unit}${resource.name}`}
+                                                      title={resource.batchTracked ? "扣减 1，先到期批次优先" : "扣减 1"}
+                                                    >
+                                                      <Minus size={14} /> {resource.quantity > 0 ? "用掉 1" : "已用完"}
+                                                    </button>
+                                                  </article>
+                                                ))}
+                                                {cellResources.length === 0 && <div className="empty-inline">这个格子还是空的。</div>}
+                                              </div>
+                                              <button className="tree-add-row" type="button" onClick={() => openCreateResource(cell.id)}><Plus size={15} /> 添加物品</button>
+                                            </div>
+                                          )}
+                                        </article>
+                                      );
+                                    })}
+                                    {cells.length === 0 && <div className="tree-empty">还没有格子。</div>}
+                                    {compact ? (
+                                      <div className="tree-add-actions">
+                                        <button
+                                          className="tree-add-row resource"
+                                          type="button"
+                                          onClick={() => openCreateResourceForFurniture(furniture.id)}
+                                          disabled={cells.length === 0}
+                                          title={cells.length === 0 ? "请先添加格子" : `添加物品到${furniture.name}`}
+                                        >
+                                          <PackagePlus size={17} /> 添加物品
+                                        </button>
+                                        <button className="tree-add-row" type="button" onClick={() => openCreateSpace(furniture.id, "cell")}><Plus size={16} /> 添加格子</button>
+                                      </div>
+                                    ) : (
+                                      <button className="tree-add-row" type="button" onClick={() => openCreateSpace(furniture.id, "cell")}><Plus size={15} /> 添加格子</button>
+                                    )}
+                                  </div>
+                                )}
+                              </article>
+                            );
+                          })}
+                          {furnitureSpaces.length === 0 && <div className="tree-empty">这个房间还没有家具。</div>}
+                          <button className="tree-add-row" type="button" onClick={() => openCreateSpace(room.id, "furniture")}><Plus size={15} /> 添加家具</button>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+                {roomSpaces.length === 0 && <div className="empty-inline">还没有房间，先建立第一个房间。</div>}
               </div>
             )}
           </section>
 
-          <section>
-            <div className="section-heading"><h2>这里的物品</h2><button className="text-button" type="button" onClick={openCreateResource}>快速新增</button></div>
-            <div className="resource-list">
-              {resources.map((resource) => (
-                <article className="resource-card" key={resource.id}>
-                  <button type="button" className="resource-main" onClick={() => void openEditResource(resource)}>
-                    <span className="activity-icon"><PackageCheck size={17} /></span>
-                    <span><strong>{resource.name}</strong><small>{resource.quantity} {resource.unit} · {resource.category || "未分类"}</small></span>
-                  </button>
-                  <button
-                    type="button"
-                    className="chip-button"
-                    onClick={() => void consumeOne(resource)}
-                    disabled={busy || resource.quantity <= 0}
-                    aria-label={`使用一${resource.unit}${resource.name}`}
-                    title={resource.batchTracked ? "扣减 1，先到期批次优先" : "扣减 1"}
-                  >
-                    <Minus size={15} /> {resource.quantity > 0 ? "用掉 1" : "已用完"}
-                  </button>
-                </article>
-              ))}
-              {resources.length === 0 && <div className="empty-inline">这里还没有物品，先记录第一件吧。</div>}
-            </div>
-          </section>
-
-          <div className="action-grid">
-            <button type="button" className="secondary-button" onClick={openCreateSpace}><CirclePlus size={18} /> 新增空间</button>
-            <button type="button" className="primary-action" onClick={openCreateResource}><CirclePlus size={18} /> 新增物品</button>
-          </div>
-
-          <button type="button" className="text-button archive-entry" onClick={() => void openArchive()} disabled={busy}><Archive size={16} /> 查看已归档物品</button>
-
-          {selectedSpace && (
-            <div className="management-row">
-              <button type="button" onClick={openEditSpace}><Edit3 size={16} /> 编辑当前空间</button>
-              <button type="button" className="danger-link" onClick={() => void archiveSpace()}><Archive size={16} /> 归档</button>
-            </div>
-          )}
+          {!compact && <button type="button" className="text-button archive-entry" onClick={() => void openArchive()} disabled={busy}><Archive size={16} /> 查看已归档物品</button>}
         </>
       )}
 
       <AppDialog
         open={spaceDialog !== null}
-        title={spaceDialog === "edit" ? "编辑空间" : "新增空间"}
-        description="空间可以嵌套，例如房间、柜体、抽屉和收纳盒。"
+        title={`${spaceDialog === "edit" ? "编辑" : "新增"}${spaceDialogLabel}`}
+        description="固定使用房间、家具、格子三级结构，物品存放在格子中。"
         onClose={() => setSpaceDialog(null)}
-        footer={<><button className="ghost-button" type="button" onClick={() => setSpaceDialog(null)}>取消</button><button className="primary-action" type="submit" form="space-form" disabled={busy}>{busy ? "保存中…" : "保存"}</button></>}
+        footer={<>{spaceDialog === "edit" && <button className="danger-button" type="button" onClick={() => void archiveSpace()} disabled={busy}><Archive size={15} /> 归档</button>}<button className="ghost-button" type="button" onClick={() => setSpaceDialog(null)}>取消</button><button className="primary-action" type="submit" form="space-form" disabled={busy}>{busy ? "保存中…" : "保存"}</button></>}
       >
         <form id="space-form" className="form-grid" onSubmit={submitSpace}>
-          <label><span>名称</span><input required maxLength={80} value={spaceDraft.name} onChange={(event) => setSpaceDraft((value) => ({ ...value, name: event.target.value }))} placeholder="例如：客厅边柜第二层" /></label>
-          <label><span>类型</span><select value={spaceDraft.kind} onChange={(event) => setSpaceDraft((value) => ({ ...value, kind: event.target.value }))}>{Object.entries(kindLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-          <label><span>上级空间</span><select value={spaceDraft.parentId} onChange={(event) => setSpaceDraft((value) => ({ ...value, parentId: event.target.value }))}><option value="">家庭根目录</option>{spaces.filter((space) => space.id !== selectedSpaceId).map((space) => <option key={space.id} value={space.id}>{space.pathLabel || space.name}</option>)}</select></label>
+          <label><span>{spaceDialogLabel}名称</span><input required maxLength={80} value={spaceDraft.name} onChange={(event) => setSpaceDraft((value) => ({ ...value, name: event.target.value }))} placeholder={spaceDialogLevel === "room" ? "例如：客厅" : spaceDialogLevel === "furniture" ? "例如：客厅边柜" : "例如：第二格"} /></label>
+          {allowedKinds.length > 1 && <label><span>类型</span><select value={spaceDraft.kind} onChange={(event) => setSpaceDraft((value) => ({ ...value, kind: event.target.value }))}>{allowedKinds.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>}
+          {spaceDialogLevel !== "room" && <label><span>上级{spaceDialogLevel === "furniture" ? "房间" : "家具"}</span><select required value={spaceDraft.parentId} onChange={(event) => setSpaceDraft((value) => ({ ...value, parentId: event.target.value }))}><option value="">请选择</option>{allowedParentSpaces.map((space) => <option key={space.id} value={space.id}>{space.pathLabel || space.name}</option>)}</select></label>}
         </form>
       </AppDialog>
 
@@ -854,30 +1180,34 @@ export function SpacesView({ initialSpaces, initialSpaceId = null, loading, onCh
 
       <AppDialog
         open={resourceDialog}
-        title={editingResource ? "编辑物品" : "新增物品"}
-        description="名称和位置是必填项，其余信息可以稍后补充。"
-        onClose={() => setResourceDialog(false)}
-        footer={<><button className="ghost-button" type="button" onClick={() => setResourceDialog(false)}>取消</button><button className="primary-action" type="submit" form="resource-form" disabled={busy}>{busy ? "保存中…" : editingResource?.batchTracked ? "保存物品信息" : "保存"}</button></>}
+        title={editingResource ? "编辑物品" : compactResourceCreate ? `添加到${resourceTargetFurniture?.name}` : "新增物品"}
+        description={compactResourceCreate ? "只需填写名称和具体格子，其他属性可在物品清单中补充。" : "名称和位置是必填项，其余信息可以稍后补充。"}
+        onClose={closeResourceDialog}
+        footer={<><button className="ghost-button" type="button" onClick={closeResourceDialog}>取消</button><button className="primary-action" type="submit" form="resource-form" disabled={resourceSubmitDisabled}>{busy ? "保存中…" : editingResource?.batchTracked ? "保存物品信息" : compactResourceCreate ? "添加" : "保存"}</button></>}
       >
         <form id="resource-form" className="form-grid two-column" onSubmit={submitResource}>
-          <label className="wide"><span>物品名称</span><input required maxLength={120} value={resourceDraft.name} onChange={(event) => setResourceDraft((value) => ({ ...value, name: event.target.value }))} /></label>
-          <label className="wide"><span>所在空间</span><select required value={resourceDraft.currentSpaceId} onChange={(event) => setResourceDraft((value) => ({ ...value, currentSpaceId: event.target.value }))}><option value="">请选择</option>{spaces.map((space) => <option key={space.id} value={space.id}>{space.pathLabel || space.name}</option>)}</select></label>
-          <label><span>{editingResource?.batchTracked ? "总数量（批次投影）" : "数量"}</span><input required min="0" type="number" value={resourceDraft.quantity} disabled={Boolean(editingResource?.batchTracked)} onChange={(event) => setResourceDraft((value) => ({ ...value, quantity: event.target.value }))} /></label>
-          <label><span>单位</span><input required value={resourceDraft.unit} disabled={Boolean(editingResource?.batchTracked)} onChange={(event) => setResourceDraft((value) => ({ ...value, unit: event.target.value }))} /></label>
-          <label><span>{editingResource?.batchTracked ? "最近到期日（批次投影）" : "到期日"}</span><input type="date" value={resourceDraft.expiresAt} disabled={Boolean(editingResource?.batchTracked)} onChange={(event) => setResourceDraft((value) => ({ ...value, expiresAt: event.target.value }))} /></label>
-          <details className="wide resource-more">
-            <summary>更多信息（可选）</summary>
-            <div className="resource-more-grid">
-              <label><span>类别</span><input value={resourceDraft.category} onChange={(event) => setResourceDraft((value) => ({ ...value, category: event.target.value }))} placeholder="食品、工具…" /></label>
-              <label><span>尺寸/规格</span><input value={resourceDraft.sizeLabel} onChange={(event) => setResourceDraft((value) => ({ ...value, sizeLabel: event.target.value }))} placeholder="小盒、30cm…" /></label>
-              <label><span>购入日</span><input type="date" value={resourceDraft.acquiredAt} onChange={(event) => setResourceDraft((value) => ({ ...value, acquiredAt: event.target.value }))} /></label>
-              <label><span>购入价（元）</span><input min="0" step="0.01" type="number" value={resourceDraft.purchasePrice} onChange={(event) => setResourceDraft((value) => ({ ...value, purchasePrice: event.target.value }))} /></label>
-              <label><span>当前估值（元）</span><input min="0" step="0.01" type="number" value={resourceDraft.estimatedValue} onChange={(event) => setResourceDraft((value) => ({ ...value, estimatedValue: event.target.value }))} /></label>
-              <label><span>最低库存</span><input min="0" type="number" value={resourceDraft.minStock} onChange={(event) => setResourceDraft((value) => ({ ...value, minStock: event.target.value }))} /></label>
-              <label><span>标签</span><input value={resourceDraft.tags} onChange={(event) => setResourceDraft((value) => ({ ...value, tags: event.target.value }))} placeholder="常用，易耗" /></label>
-              <label className="wide"><span>备注</span><textarea rows={3} value={resourceDraft.notes} onChange={(event) => setResourceDraft((value) => ({ ...value, notes: event.target.value }))} /></label>
-            </div>
-          </details>
+          <label className="wide"><span>物品名称</span><input autoFocus={compactResourceCreate} required maxLength={120} value={resourceDraft.name} onChange={(event) => setResourceDraft((value) => ({ ...value, name: event.target.value }))} /></label>
+          <label className="wide"><span>所在格子</span><select required value={resourceDraft.currentSpaceId} onChange={(event) => setResourceDraft((value) => ({ ...value, currentSpaceId: event.target.value }))}><option value="">请选择</option>{resourceSpaceOptions.map((space) => <option key={space.id} value={space.id}>{space.pathLabel || space.name}</option>)}</select></label>
+          {!compactResourceCreate && (
+            <>
+              <label><span>{editingResource?.batchTracked ? "总数量（批次投影）" : "数量"}</span><input required min="0" type="number" value={resourceDraft.quantity} disabled={Boolean(editingResource?.batchTracked)} onChange={(event) => setResourceDraft((value) => ({ ...value, quantity: event.target.value }))} /></label>
+              <label><span>单位</span><input required value={resourceDraft.unit} disabled={Boolean(editingResource?.batchTracked)} onChange={(event) => setResourceDraft((value) => ({ ...value, unit: event.target.value }))} /></label>
+              <label><span>{editingResource?.batchTracked ? "最近到期日（批次投影）" : "到期日"}</span><input type="date" value={resourceDraft.expiresAt} disabled={Boolean(editingResource?.batchTracked)} onChange={(event) => setResourceDraft((value) => ({ ...value, expiresAt: event.target.value }))} /></label>
+              <details className="wide resource-more">
+                <summary>更多信息（可选）</summary>
+                <div className="resource-more-grid">
+                  <label><span>类别</span><input value={resourceDraft.category} onChange={(event) => setResourceDraft((value) => ({ ...value, category: event.target.value }))} placeholder="食品、工具…" /></label>
+                  <label><span>尺寸/规格</span><input value={resourceDraft.sizeLabel} onChange={(event) => setResourceDraft((value) => ({ ...value, sizeLabel: event.target.value }))} placeholder="小盒、30cm…" /></label>
+                  <label><span>购入日</span><input type="date" value={resourceDraft.acquiredAt} onChange={(event) => setResourceDraft((value) => ({ ...value, acquiredAt: event.target.value }))} /></label>
+                  <label><span>购入价（元）</span><input min="0" step="0.01" type="number" value={resourceDraft.purchasePrice} onChange={(event) => setResourceDraft((value) => ({ ...value, purchasePrice: event.target.value }))} /></label>
+                  <label><span>当前估值（元）</span><input min="0" step="0.01" type="number" value={resourceDraft.estimatedValue} onChange={(event) => setResourceDraft((value) => ({ ...value, estimatedValue: event.target.value }))} /></label>
+                  <label><span>最低库存</span><input min="0" type="number" value={resourceDraft.minStock} onChange={(event) => setResourceDraft((value) => ({ ...value, minStock: event.target.value }))} /></label>
+                  <label><span>标签</span><input value={resourceDraft.tags} onChange={(event) => setResourceDraft((value) => ({ ...value, tags: event.target.value }))} placeholder="常用，易耗" /></label>
+                  <label className="wide"><span>备注</span><textarea rows={3} value={resourceDraft.notes} onChange={(event) => setResourceDraft((value) => ({ ...value, notes: event.target.value }))} /></label>
+                </div>
+              </details>
+            </>
+          )}
           {editingResource && (
             <details className="wide resource-more">
               <summary>库存与批次</summary>

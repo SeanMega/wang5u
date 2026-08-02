@@ -5,6 +5,7 @@ import {
   desc,
   eq,
   inArray,
+  isNull,
   lt,
   lte,
   or,
@@ -15,9 +16,12 @@ import {
   confirmationTasks,
   mediaAssets,
   observations,
+  resources,
+  spaces,
 } from "@/db/schema";
 import { db } from "@/lib/db";
 import { PHASE_ZERO_HOUSEHOLD_ID } from "@/lib/household";
+import { prepareImageInventoryCandidate } from "@/lib/image-inventory";
 import { readStoredMedia } from "@/lib/media";
 import {
   isMiniMaxConfigured,
@@ -34,6 +38,7 @@ const MAX_MANUAL_RETRIES = 20;
 const imagePayloadSchema = z.object({
   context: z.string().trim().max(500).optional(),
   targetSpaceId: z.string().uuid().optional(),
+  dateMediaAssetId: z.string().uuid().optional(),
 }).strict();
 
 export type AiJobStatus = "pending" | "processing" | "retry_wait" | "blocked" | "failed" | "succeeded";
@@ -108,6 +113,7 @@ export async function enqueueImageInventoryJob(
   mediaAssetId: string,
   context?: string,
   targetSpaceId?: string,
+  dateMediaAssetId?: string,
 ) {
   return db.transaction(async (tx) => {
     const [asset] = await tx.select().from(mediaAssets).where(and(
@@ -115,6 +121,16 @@ export async function enqueueImageInventoryJob(
       eq(mediaAssets.householdId, PHASE_ZERO_HOUSEHOLD_ID),
     )).for("update").limit(1);
     if (!asset) throw new AiJobOperationError("媒体资产不存在", 404);
+    if (dateMediaAssetId === mediaAssetId) {
+      throw new AiJobOperationError("商品照片与日期特写不能是同一媒体资产", 400);
+    }
+    const [dateAsset] = dateMediaAssetId
+      ? await tx.select().from(mediaAssets).where(and(
+        eq(mediaAssets.id, dateMediaAssetId),
+        eq(mediaAssets.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+      )).for("update").limit(1)
+      : [];
+    if (dateMediaAssetId && !dateAsset) throw new AiJobOperationError("日期特写媒体资产不存在", 404);
 
     const [existingJob] = await tx.select().from(aiJobs).where(eq(aiJobs.mediaAssetId, mediaAssetId)).limit(1);
     if (existingJob) return { observation: null, job: existingJob };
@@ -123,7 +139,10 @@ export async function enqueueImageInventoryJob(
       householdId: PHASE_ZERO_HOUSEHOLD_ID,
       source: "image",
       rawText: context?.trim() ? `图片盘点：${context.trim()}` : "图片盘点",
-      extractedData: { mediaAssetId },
+      extractedData: {
+        mediaAssetId,
+        mediaAssetIds: [mediaAssetId, ...(dateAsset ? [dateAsset.id] : [])],
+      },
       status: "pending",
     }).returning();
     const [job] = await tx.insert(aiJobs).values({
@@ -134,6 +153,7 @@ export async function enqueueImageInventoryJob(
       payload: {
         ...(context?.trim() ? { context: context.trim() } : {}),
         ...(targetSpaceId ? { targetSpaceId } : {}),
+        ...(dateAsset ? { dateMediaAssetId: dateAsset.id } : {}),
       },
       maxAttempts: DEFAULT_MAX_ATTEMPTS,
     }).returning();
@@ -141,6 +161,12 @@ export async function enqueueImageInventoryJob(
       observationId: observation.id,
       metadata: { ...asset.metadata, analysisStatus: "pending", aiJobId: job.id },
     }).where(eq(mediaAssets.id, asset.id));
+    if (dateAsset) {
+      await tx.update(mediaAssets).set({
+        observationId: observation.id,
+        metadata: { ...dateAsset.metadata, analysisStatus: "pending", aiJobId: job.id },
+      }).where(eq(mediaAssets.id, dateAsset.id));
+    }
     return { observation, job };
   });
 }
@@ -186,8 +212,20 @@ async function claimAiJob(workerId: string, jobId?: string): Promise<ClaimedAiJo
       }).where(eq(observations.id, claimed.observationId));
     }
     if (claimed.mediaAssetId) {
-      const [asset] = await tx.select().from(mediaAssets).where(eq(mediaAssets.id, claimed.mediaAssetId)).limit(1);
-      if (asset) {
+      const parsedImagePayload = claimed.jobKind === "image_inventory"
+        ? imagePayloadSchema.safeParse(claimed.payload)
+        : null;
+      const mediaAssetIds = [
+        claimed.mediaAssetId,
+        ...(parsedImagePayload?.success && parsedImagePayload.data.dateMediaAssetId
+          ? [parsedImagePayload.data.dateMediaAssetId]
+          : []),
+      ];
+      const jobAssets = await tx.select().from(mediaAssets).where(and(
+        inArray(mediaAssets.id, mediaAssetIds),
+        eq(mediaAssets.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+      ));
+      for (const asset of jobAssets) {
         await tx.update(mediaAssets).set({
           metadata: {
             ...asset.metadata,
@@ -256,14 +294,34 @@ async function completeImageJob(job: ClaimedAiJob, inventory: ImageInventoryResu
     if (current?.status !== "processing" || current.leaseToken !== job.leaseToken) return null;
     if (!current.observationId || !current.mediaAssetId) throw new Error("Image AI job target is incomplete");
     const parsedPayload = imagePayloadSchema.parse(current.payload);
+    const mediaAssetIds = [
+      current.mediaAssetId,
+      ...(parsedPayload.dateMediaAssetId ? [parsedPayload.dateMediaAssetId] : []),
+    ];
     const now = new Date();
     const candidateResults: Array<{ observationId: string; taskId: string; extracted: Record<string, unknown> }> = [];
+    const currentResources = await tx.select({
+      id: resources.id,
+      name: resources.name,
+      currentSpaceId: resources.currentSpaceId,
+      unit: resources.unit,
+      brand: resources.brand,
+      sizeLabel: resources.sizeLabel,
+    }).from(resources).where(and(
+      eq(resources.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+      isNull(resources.archivedAt),
+    )).limit(500);
 
     for (const [candidateIndex, candidate] of inventory.candidates.entries()) {
+      const preparedCandidate = prepareImageInventoryCandidate(
+        candidate,
+        currentResources,
+        parsedPayload.targetSpaceId,
+      );
       const extracted = {
-        ...candidate,
+        ...preparedCandidate,
         mediaAssetId: current.mediaAssetId,
-        ...(parsedPayload.targetSpaceId ? { targetSpaceId: parsedPayload.targetSpaceId } : {}),
+        mediaAssetIds,
       };
       let [candidateObservation] = await tx.select().from(observations).where(and(
         eq(observations.aiJobId, current.id),
@@ -289,9 +347,9 @@ async function completeImageJob(job: ClaimedAiJob, inventory: ImageInventoryResu
         [task] = await tx.insert(confirmationTasks).values({
           householdId: PHASE_ZERO_HOUSEHOLD_ID,
           observationId: candidateObservation.id,
-          title: `确认图片候选：${candidate.resourceName}`,
-          summary: candidate.explanation,
-          riskLevel: candidate.riskLevel,
+          title: `确认图片候选：${preparedCandidate.resourceName}`,
+          summary: preparedCandidate.explanation,
+          riskLevel: preparedCandidate.riskLevel,
         }).returning();
       }
       candidateResults.push({ observationId: candidateObservation.id, taskId: task.id, extracted });
@@ -301,6 +359,7 @@ async function completeImageJob(job: ClaimedAiJob, inventory: ImageInventoryResu
     await tx.update(observations).set({
       extractedData: {
         mediaAssetId: current.mediaAssetId,
+        mediaAssetIds,
         summary: inventory.summary,
         candidateObservationIds,
       },
@@ -311,22 +370,28 @@ async function completeImageJob(job: ClaimedAiJob, inventory: ImageInventoryResu
       processedAt: now,
     }).where(eq(observations.id, current.observationId));
 
-    const [asset] = await tx.select().from(mediaAssets).where(eq(mediaAssets.id, current.mediaAssetId)).limit(1);
-    if (!asset) throw new Error("Image AI job media asset was removed");
-    await tx.update(mediaAssets).set({
-      observationId: current.observationId,
-      metadata: {
-        ...asset.metadata,
-        analysisStatus: "completed",
-        aiJobId: current.id,
-        summary: inventory.summary,
-        candidateCount: candidateResults.length,
-        candidateObservationIds,
-      },
-    }).where(eq(mediaAssets.id, asset.id));
+    const jobAssets = await tx.select().from(mediaAssets).where(and(
+      inArray(mediaAssets.id, mediaAssetIds),
+      eq(mediaAssets.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+    ));
+    if (jobAssets.length !== mediaAssetIds.length) throw new Error("Image AI job media asset was removed");
+    for (const asset of jobAssets) {
+      await tx.update(mediaAssets).set({
+        observationId: current.observationId,
+        metadata: {
+          ...asset.metadata,
+          analysisStatus: "completed",
+          aiJobId: current.id,
+          summary: inventory.summary,
+          candidateCount: candidateResults.length,
+          candidateObservationIds,
+        },
+      }).where(eq(mediaAssets.id, asset.id));
+    }
 
     const result = {
       mediaAssetId: current.mediaAssetId,
+      mediaAssetIds,
       summary: inventory.summary,
       candidates: candidateResults,
     };
@@ -372,8 +437,20 @@ async function failClaimedJob(job: ClaimedAiJob, error: unknown, blocked = false
       }).where(eq(observations.id, current.observationId));
     }
     if (current.mediaAssetId) {
-      const [asset] = await tx.select().from(mediaAssets).where(eq(mediaAssets.id, current.mediaAssetId)).limit(1);
-      if (asset) {
+      const parsedImagePayload = current.jobKind === "image_inventory"
+        ? imagePayloadSchema.safeParse(current.payload)
+        : null;
+      const mediaAssetIds = [
+        current.mediaAssetId,
+        ...(parsedImagePayload?.success && parsedImagePayload.data.dateMediaAssetId
+          ? [parsedImagePayload.data.dateMediaAssetId]
+          : []),
+      ];
+      const jobAssets = await tx.select().from(mediaAssets).where(and(
+        inArray(mediaAssets.id, mediaAssetIds),
+        eq(mediaAssets.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+      ));
+      for (const asset of jobAssets) {
         await tx.update(mediaAssets).set({
           metadata: {
             ...asset.metadata,
@@ -396,29 +473,78 @@ async function processClaimedAiJob(job: ClaimedAiJob): Promise<AiJobRunResult> {
   try {
     if (job.jobKind === "text_observation") {
       if (!job.observationId) throw new Error("Text AI job is missing its observation");
-      const [observation] = await db.select({ rawText: observations.rawText }).from(observations)
-        .where(and(
-          eq(observations.id, job.observationId),
-          eq(observations.householdId, PHASE_ZERO_HOUSEHOLD_ID),
-        )).limit(1);
+      const [[observation], resourceRows, spaceRows] = await Promise.all([
+        db.select({ rawText: observations.rawText }).from(observations)
+          .where(and(
+            eq(observations.id, job.observationId),
+            eq(observations.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+          )).limit(1),
+        db.select({
+          id: resources.id,
+          name: resources.name,
+          quantity: resources.quantity,
+          unit: resources.unit,
+          batchTracked: resources.batchTracked,
+          expiresAt: resources.expiresAt,
+          spaceName: spaces.name,
+        }).from(resources)
+          .leftJoin(spaces, eq(resources.currentSpaceId, spaces.id))
+          .where(and(
+            eq(resources.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+            isNull(resources.archivedAt),
+          ))
+          .orderBy(asc(resources.name))
+          .limit(300),
+        db.select({
+          id: spaces.id,
+          parentId: spaces.parentId,
+          name: spaces.name,
+          kind: spaces.kind,
+          pathLabel: spaces.pathLabel,
+        }).from(spaces)
+          .where(and(
+            eq(spaces.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+            isNull(spaces.archivedAt),
+          ))
+          .orderBy(asc(spaces.pathLabel))
+          .limit(500),
+      ]);
       if (!observation?.rawText) throw new Error("Text AI job has no text to parse");
-      const extracted = await parseHouseholdObservation(observation.rawText);
+      const extracted = await parseHouseholdObservation(
+        observation.rawText,
+        resourceRows.map((resource) => ({
+          ...resource,
+          expiresAt: resource.expiresAt?.toISOString() ?? null,
+        })),
+        spaceRows,
+      );
       const result = await completeTextJob(job, extracted);
       return { claimed: true, jobId: job.id, status: result ? "succeeded" : "processing", result };
     }
 
     if (job.jobKind === "image_inventory") {
       if (!job.mediaAssetId) throw new Error("Image AI job is missing its media asset");
-      const [asset] = await db.select().from(mediaAssets).where(and(
-        eq(mediaAssets.id, job.mediaAssetId),
-        eq(mediaAssets.householdId, PHASE_ZERO_HOUSEHOLD_ID),
-      )).limit(1);
-      if (!asset) throw new Error("Image AI job media asset was removed");
       const payload = imagePayloadSchema.parse(job.payload);
-      const bytes = await readStoredMedia(asset.storageKey);
+      const mediaAssetIds = [
+        job.mediaAssetId,
+        ...(payload.dateMediaAssetId ? [payload.dateMediaAssetId] : []),
+      ];
+      const jobAssets = await db.select().from(mediaAssets).where(and(
+        inArray(mediaAssets.id, mediaAssetIds),
+        eq(mediaAssets.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+      ));
+      if (jobAssets.length !== mediaAssetIds.length) throw new Error("Image AI job media asset was removed");
+      const assetsById = new Map(jobAssets.map((asset) => [asset.id, asset]));
+      const images = await Promise.all(mediaAssetIds.map(async (mediaAssetId) => {
+        const asset = assetsById.get(mediaAssetId);
+        if (!asset) throw new Error("Image AI job media asset was removed");
+        return {
+          bytes: await readStoredMedia(asset.storageKey),
+          mimeType: asset.mimeType as "image/jpeg" | "image/png" | "image/webp",
+        };
+      }));
       const inventory = await parseHouseholdInventoryImage(
-        bytes,
-        asset.mimeType as "image/jpeg" | "image/png" | "image/webp",
+        images,
         payload.context,
       );
       const result = await completeImageJob(job, inventory);
@@ -481,8 +607,20 @@ export async function retryAiJob(jobId: string) {
         .where(eq(observations.id, job.observationId));
     }
     if (job.mediaAssetId) {
-      const [asset] = await tx.select().from(mediaAssets).where(eq(mediaAssets.id, job.mediaAssetId)).limit(1);
-      if (asset) {
+      const parsedImagePayload = job.jobKind === "image_inventory"
+        ? imagePayloadSchema.safeParse(job.payload)
+        : null;
+      const mediaAssetIds = [
+        job.mediaAssetId,
+        ...(parsedImagePayload?.success && parsedImagePayload.data.dateMediaAssetId
+          ? [parsedImagePayload.data.dateMediaAssetId]
+          : []),
+      ];
+      const jobAssets = await tx.select().from(mediaAssets).where(and(
+        inArray(mediaAssets.id, mediaAssetIds),
+        eq(mediaAssets.householdId, PHASE_ZERO_HOUSEHOLD_ID),
+      ));
+      for (const asset of jobAssets) {
         await tx.update(mediaAssets).set({
           metadata: { ...asset.metadata, analysisStatus: "pending", aiJobId: job.id },
         }).where(eq(mediaAssets.id, asset.id));

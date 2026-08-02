@@ -12,8 +12,38 @@ export const isoDateSchema = z.string().trim().refine(
 
 const nullableDateSchema = z.union([isoDateSchema, z.null()]);
 const nullableShortTextSchema = z.union([z.string().trim().max(120), z.null()]);
+const nullableStorageConditionSchema = z.union([z.string().trim().max(500), z.null()]);
+const nullableRawDateTextSchema = z.union([z.string().trim().max(2000), z.null()]);
+const nullableShelfLifeValueSchema = z.union([z.number().int().min(1).max(10_000), z.null()]);
+const nullableShelfLifeUnitSchema = z.enum(["day", "month", "year"]).nullable();
+const nullableDateSourceSchema = z.enum([
+  "explicit_expiry",
+  "produced_plus_shelf_life",
+  "ambiguous",
+  "none",
+]).nullable();
 const floorKeySchema = z.enum(["1f", "2f"]);
 const mapCoordinateSchema = z.number().int().min(0).max(10_000);
+
+function validateShelfLifePair(
+  value: { shelfLifeValue?: number | null; shelfLifeUnit?: "day" | "month" | "year" | null },
+  context: z.RefinementCtx,
+) {
+  const hasValueField = value.shelfLifeValue !== undefined;
+  const hasUnitField = value.shelfLifeUnit !== undefined;
+  if (!hasValueField && !hasUnitField) return;
+  if (
+    !hasValueField
+    || !hasUnitField
+    || (value.shelfLifeValue === null) !== (value.shelfLifeUnit === null)
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["shelfLifeValue"],
+      message: "保质期数值与单位必须同时填写或同时清除",
+    });
+  }
+}
 
 function validateFloorplanPlacement(
   value: { floorKey?: "1f" | "2f" | null; mapX?: number | null; mapY?: number | null },
@@ -37,25 +67,41 @@ export const resourceBatchCreateSchema = z.object({
   quantity: z.number().int().min(1).max(2_000_000_000),
   unit: z.string().trim().min(1).max(20).optional(),
   label: nullableShortTextSchema.optional(),
+  producedAt: optionalNullableDateSchema,
+  shelfLifeValue: nullableShelfLifeValueSchema.optional(),
+  shelfLifeUnit: nullableShelfLifeUnitSchema.optional(),
+  openedShelfLifeDays: nullableShelfLifeValueSchema.optional(),
   expiresAt: optionalNullableDateSchema,
   acquiredAt: optionalNullableDateSchema,
   openedAt: optionalNullableDateSchema,
+  storageCondition: nullableStorageConditionSchema.optional(),
+  rawDateText: nullableRawDateTextSchema.optional(),
+  dateSource: nullableDateSourceSchema.optional(),
   // Safe default: the first batch preserves any existing unbatched stock as a
   // separate "initial inventory" batch. Set this only when describing/replacing
   // the whole existing quantity rather than receiving additional stock.
   replaceUnbatchedQuantity: z.boolean().optional().default(false),
   note: z.string().trim().max(500).optional(),
-}).strict();
+}).strict().superRefine(validateShelfLifePair);
 
 export const resourceBatchUpdateSchema = z.object({
   quantity: nonNegativeIntegerSchema.optional(),
   unit: z.string().trim().min(1).max(20).optional(),
   label: nullableShortTextSchema.optional(),
+  producedAt: optionalNullableDateSchema,
+  shelfLifeValue: nullableShelfLifeValueSchema.optional(),
+  shelfLifeUnit: nullableShelfLifeUnitSchema.optional(),
+  openedShelfLifeDays: nullableShelfLifeValueSchema.optional(),
   expiresAt: optionalNullableDateSchema,
   acquiredAt: optionalNullableDateSchema,
   openedAt: optionalNullableDateSchema,
+  storageCondition: nullableStorageConditionSchema.optional(),
+  rawDateText: nullableRawDateTextSchema.optional(),
+  dateSource: nullableDateSourceSchema.optional(),
   note: z.string().trim().max(500).optional(),
-}).strict().refine((value) => Object.keys(value).some((key) => key !== "note"), "至少提供一个要修改的批次字段");
+}).strict()
+  .superRefine(validateShelfLifePair)
+  .refine((value) => Object.keys(value).some((key) => key !== "note"), "至少提供一个要修改的批次字段");
 
 export const resourceBatchConsumeSchema = z.object({
   quantity: z.number().int().min(1).max(2_000_000_000),
@@ -85,6 +131,29 @@ export const spaceUpdateSchema = z.object({
 }).strict()
   .refine((value) => Object.keys(value).length > 0, "至少提供一个要修改的字段")
   .superRefine(validateFloorplanPlacement);
+
+export const spaceLayoutUpdateSchema = z.object({
+  columns: z.number().int().min(1).max(4),
+  cells: z.array(z.object({
+    id: idSchema,
+    order: z.number().int().min(0).max(999),
+    span: z.number().int().min(1).max(4),
+  }).strict()).max(100),
+}).strict().superRefine((value, context) => {
+  const ids = new Set(value.cells.map((cell) => cell.id));
+  if (ids.size !== value.cells.length) {
+    context.addIssue({ code: "custom", path: ["cells"], message: "格子不能重复" });
+  }
+  const orders = [...value.cells.map((cell) => cell.order)].sort((left, right) => left - right);
+  if (orders.some((order, index) => order !== index)) {
+    context.addIssue({ code: "custom", path: ["cells"], message: "格子顺序必须从 0 连续排列" });
+  }
+  value.cells.forEach((cell, index) => {
+    if (cell.span > value.columns) {
+      context.addIssue({ code: "custom", path: ["cells", index, "span"], message: "格子宽度不能超过布局列数" });
+    }
+  });
+});
 
 export const resourceCreateSchema = z.object({
   name: shortTextSchema,

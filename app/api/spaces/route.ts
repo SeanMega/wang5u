@@ -50,7 +50,7 @@ export async function POST(request: Request) {
         : null;
       if (parsed.data.parentId && !parent) return { error: "上级空间不存在或已归档", status: 404 as const };
 
-      const siblings = await tx.select({ name: spaces.name }).from(spaces).where(and(
+      const siblings = await tx.select({ name: spaces.name, layoutOrder: spaces.layoutOrder }).from(spaces).where(and(
         eq(spaces.householdId, PHASE_ZERO_HOUSEHOLD_ID),
         parsed.data.parentId ? eq(spaces.parentId, parsed.data.parentId) : isNull(spaces.parentId),
         isNull(spaces.archivedAt),
@@ -58,6 +58,12 @@ export async function POST(request: Request) {
       if (siblings.some((row) => row.name.localeCompare(parsed.data.name, undefined, { sensitivity: "accent" }) === 0)) {
         return { error: "同一层级已有同名空间", status: 409 as const };
       }
+
+      const parentIsRoom = parent?.parentId === null && parent.kind === "room";
+      const parentIsFurniture = Boolean(parent && parent.parentId !== null && parent.kind !== "room");
+      const nextLayoutOrder = parentIsFurniture
+        ? Math.max(-1, ...siblings.map((row) => row.layoutOrder ?? -1)) + 1
+        : null;
 
       const [space] = await tx.insert(spaces).values({
         householdId: PHASE_ZERO_HOUSEHOLD_ID,
@@ -68,14 +74,42 @@ export async function POST(request: Request) {
         floorKey: parsed.data.floorKey,
         mapX: parsed.data.mapX,
         mapY: parsed.data.mapY,
+        layoutColumns: parentIsRoom && parsed.data.kind !== "room" ? 2 : null,
+        layoutOrder: nextLayoutOrder,
+        layoutSpan: parentIsFurniture ? 1 : null,
       }).returning();
+
+      const shouldCreateDefaultCell = parentIsRoom
+        && space.kind !== "room";
+      const [defaultCell] = shouldCreateDefaultCell
+        ? await tx.insert(spaces).values({
+          householdId: PHASE_ZERO_HOUSEHOLD_ID,
+          parentId: space.id,
+          name: "待整理格",
+          kind: "shelf",
+          pathLabel: makeSpacePath("待整理格", space.pathLabel),
+          layoutOrder: 0,
+          layoutSpan: 1,
+        }).returning()
+        : [];
+
       await tx.insert(resourceEvents).values({
         householdId: PHASE_ZERO_HOUSEHOLD_ID,
         eventType: "space_created",
         summary: `新增空间：${space.pathLabel}`,
-        payload: { spaceId: space.id, parentId: space.parentId, kind: space.kind },
+        payload: {
+          spaceId: space.id,
+          parentId: space.parentId,
+          kind: space.kind,
+          defaultCellId: defaultCell?.id ?? null,
+        },
       });
-      return { space: { ...space, resourceCount: 0, childCount: 0 } };
+      return {
+        space: { ...space, resourceCount: 0, childCount: defaultCell ? 1 : 0 },
+        defaultCell: defaultCell
+          ? { ...defaultCell, resourceCount: 0, childCount: 0 }
+          : null,
+      };
     });
     if ("error" in result && typeof result.error === "string") return apiError(result.error, result.status ?? 409);
     return NextResponse.json(result, { status: 201 });

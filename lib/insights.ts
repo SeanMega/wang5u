@@ -4,6 +4,13 @@ import { db } from "@/lib/db";
 import { PHASE_ZERO_HOUSEHOLD_ID } from "@/lib/household";
 import { effectiveExpirySnoozes } from "@/lib/resource-actions";
 import { classifyExpiryWindow, daysUntilExpiry } from "@/lib/expiry-window";
+import {
+  insightStorageCellById,
+  isStoredInRefrigerator,
+  mostCommonStorageCell,
+  preferredGeneralStorageCell,
+  preferredRefrigeratorCell,
+} from "@/lib/insight-storage-targets";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 
@@ -191,12 +198,12 @@ export async function getHouseholdInsights(now = new Date()) {
     targetSpaceName: string | null;
   }> = [];
 
-  const fridge = spaceRows.find((space) => includesAny(`${space.kind} ${space.name} ${space.pathLabel}`, ["冰箱", "fridge"]));
-  const generalStorage = spaceRows.find((space) => includesAny(`${space.kind} ${space.name}`, ["柜", "cabinet", "closet", "储物"]));
+  const fridgeTarget = preferredRefrigeratorCell(spaceRows);
+  const generalStorageTarget = preferredGeneralStorageCell(spaceRows);
 
   for (const resource of resourceRows.filter((item) => item.currentSpaceId === null)) {
     const foodLike = includesAny(`${resource.category} ${resource.name}`, ["食品", "饮料", "牛奶", "蔬菜", "水果"]);
-    const target = foodLike ? fridge : generalStorage;
+    const target = foodLike ? fridgeTarget : generalStorageTarget;
     storageSuggestions.push({
       id: `unlocated:${resource.id}`,
       type: "unlocated",
@@ -209,21 +216,21 @@ export async function getHouseholdInsights(now = new Date()) {
     });
   }
 
-  if (fridge) {
+  if (fridgeTarget) {
     for (const resource of expiringResources.filter((item) => {
       const days = daysUntilExpiry(item.expiresAt!, now);
-      return days >= 0 && days <= 30 && item.currentSpaceId !== fridge.id
+      return days >= 0 && days <= 30 && !isStoredInRefrigerator(item.currentSpaceId, spaceRows)
         && includesAny(`${item.category} ${item.name}`, ["食品", "饮料", "牛奶", "蔬菜", "水果"]);
     })) {
       storageSuggestions.push({
         id: `expiry:${resource.id}`,
         type: "expiry_storage",
-        title: `将“${resource.name}”放入${fridge.name}`,
+        title: `将“${resource.name}”放入${fridgeTarget.name}`,
         reason: `该物品 ${daysUntilExpiry(resource.expiresAt!, now)} 天内到期，当前不在冰箱。`,
         factors: ["30 天内到期", "食品/饮料类", "当前不在冰箱"],
         resourceIds: [resource.id],
-        targetSpaceId: fridge.id,
-        targetSpaceName: fridge.pathLabel,
+        targetSpaceId: fridgeTarget.id,
+        targetSpaceName: fridgeTarget.pathLabel,
       });
     }
   }
@@ -239,8 +246,7 @@ export async function getHouseholdInsights(now = new Date()) {
     const counts = new Map<string, number>();
     for (const resource of group) counts.set(resource.currentSpaceId!, (counts.get(resource.currentSpaceId!) ?? 0) + 1);
     if (counts.size < 3) continue;
-    const targetSpaceId = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
-    const target = spaceById.get(targetSpaceId);
+    const target = mostCommonStorageCell(counts, spaceRows);
     storageSuggestions.push({
       id: `category:${category}`,
       type: "category_consolidation",
@@ -248,12 +254,17 @@ export async function getHouseholdInsights(now = new Date()) {
       reason: `该类物品分散在 ${counts.size} 个空间，建议以${target?.name ?? "一个固定空间"}为主存放。`,
       factors: [`物品数 ${group.length}`, `分散空间数 ${counts.size}`, "按类别就近集中"],
       resourceIds: group.map((resource) => resource.id),
-      targetSpaceId,
+      targetSpaceId: target?.id ?? null,
       targetSpaceName: target?.pathLabel ?? null,
     });
   }
 
-  for (const resource of resourceRows.filter((item) => item.sizeLabel && item.useCount <= 2 && generalStorage && item.currentSpaceId !== generalStorage.id)) {
+  for (const resource of resourceRows.filter((item) => (
+    item.sizeLabel
+    && item.useCount <= 2
+    && generalStorageTarget
+    && item.currentSpaceId !== generalStorageTarget.id
+  ))) {
     storageSuggestions.push({
       id: `bulky:${resource.id}`,
       type: "bulky_low_use",
@@ -261,10 +272,19 @@ export async function getHouseholdInsights(now = new Date()) {
       reason: `该物品体积标注为“${resource.sizeLabel}”且使用频率低，可让出高频储物位。`,
       factors: [`体积：${resource.sizeLabel}`, `使用次数：${resource.useCount}`, "低频大件适合次要储物位"],
       resourceIds: [resource.id],
-      targetSpaceId: generalStorage!.id,
-      targetSpaceName: generalStorage!.pathLabel,
+      targetSpaceId: generalStorageTarget!.id,
+      targetSpaceName: generalStorageTarget!.pathLabel,
     });
   }
+
+  const safeStorageSuggestions = storageSuggestions.map((suggestion) => {
+    const target = insightStorageCellById(suggestion.targetSpaceId, spaceRows);
+    return {
+      ...suggestion,
+      targetSpaceId: target?.id ?? null,
+      targetSpaceName: target?.pathLabel ?? null,
+    };
+  });
 
   return {
     generatedAt: now.toISOString(),
@@ -285,6 +305,6 @@ export async function getHouseholdInsights(now = new Date()) {
     expiry: { expired, within7Days, within30Days },
     lowStock,
     declutter,
-    storageSuggestions,
+    storageSuggestions: safeStorageSuggestions,
   };
 }

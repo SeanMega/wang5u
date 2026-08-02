@@ -1,6 +1,7 @@
-import { and, asc, eq, ilike, inArray, isNull, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { resources, spaces } from "@/db/schema";
 import { db } from "@/lib/db";
+import { scoreSearchFields } from "@/lib/fuzzy-search";
 import { PHASE_ZERO_HOUSEHOLD_ID } from "@/lib/household";
 
 export type HouseholdResourceMatch = {
@@ -30,10 +31,10 @@ export type HouseholdSpaceContents = {
 export async function findHouseholdResources(query: string, limit = 10): Promise<HouseholdResourceMatch[]> {
   const normalized = query.trim().slice(0, 200);
   if (!normalized) return [];
-  const escaped = normalized.replace(/[\\%_]/g, "\\$&");
-  return db.select({
+  const rows = await db.select({
     id: resources.id,
     name: resources.name,
+    brand: resources.brand,
     category: resources.category,
     quantity: resources.quantity,
     unit: resources.unit,
@@ -41,17 +42,45 @@ export async function findHouseholdResources(query: string, limit = 10): Promise
     confidence: resources.confidence,
     lastConfirmedAt: resources.lastConfirmedAt,
     expiresAt: resources.expiresAt,
+    notes: resources.notes,
+    tags: resources.tags,
     spaceId: spaces.id,
     spaceName: spaces.name,
     pathLabel: spaces.pathLabel,
   }).from(resources).leftJoin(spaces, eq(resources.currentSpaceId, spaces.id)).where(and(
     eq(resources.householdId, PHASE_ZERO_HOUSEHOLD_ID),
     isNull(resources.archivedAt),
-    or(
-      ilike(resources.name, `%${escaped}%`),
-      ilike(resources.category, `%${escaped}%`),
-    ),
-  )).orderBy(asc(resources.name)).limit(Math.min(Math.max(limit, 1), 20));
+  )).orderBy(asc(resources.name));
+
+  return rows.flatMap((row) => {
+    const score = scoreSearchFields(normalized, [
+      { value: row.name, weight: 0 },
+      { value: row.brand, weight: 70 },
+      { value: row.category, weight: 90 },
+      ...(row.tags ?? []).map((tag) => ({ value: tag, weight: 110 })),
+      { value: row.notes, weight: 160, fuzzy: false },
+    ]);
+    if (score == null) return [];
+    const match: HouseholdResourceMatch = {
+      id: row.id,
+      name: row.name,
+      category: row.category,
+      quantity: row.quantity,
+      unit: row.unit,
+      state: row.state,
+      confidence: row.confidence,
+      lastConfirmedAt: row.lastConfirmedAt,
+      expiresAt: row.expiresAt,
+      spaceId: row.spaceId,
+      spaceName: row.spaceName,
+      pathLabel: row.pathLabel,
+    };
+    return [{ score, match }];
+  }).sort((left, right) => left.score - right.score
+      || left.match.name.localeCompare(right.match.name, "zh-CN")
+      || left.match.id.localeCompare(right.match.id))
+    .slice(0, Math.min(Math.max(limit, 1), 20))
+    .map(({ match }) => match);
 }
 
 export function serializeHouseholdResourceMatches(rows: HouseholdResourceMatch[]) {
@@ -96,13 +125,22 @@ export async function findHouseholdSpaceContents(query: string, limit = 50): Pro
     isNull(spaces.archivedAt),
   )).orderBy(asc(spaces.pathLabel));
 
-  const normalizedLower = normalized.toLocaleLowerCase("zh-CN");
+  const normalizedLower = normalized.normalize("NFKC").toLocaleLowerCase("zh-CN");
   const exactMatches = allSpaces.filter((space) =>
-    space.name.toLocaleLowerCase("zh-CN") === normalizedLower
-    || space.pathLabel.toLocaleLowerCase("zh-CN") === normalizedLower);
-  const matchedSpaces = exactMatches.length > 0 ? exactMatches : allSpaces.filter((space) =>
-    space.name.toLocaleLowerCase("zh-CN").includes(normalizedLower)
-    || space.pathLabel.toLocaleLowerCase("zh-CN").includes(normalizedLower));
+    space.name.normalize("NFKC").toLocaleLowerCase("zh-CN") === normalizedLower
+    || space.pathLabel.normalize("NFKC").toLocaleLowerCase("zh-CN") === normalizedLower);
+  const matchedSpaces = exactMatches.length > 0 ? exactMatches : allSpaces
+    .flatMap((space) => {
+      const score = scoreSearchFields(normalized, [
+        { value: space.name, weight: 0 },
+        { value: space.pathLabel, weight: 80 },
+      ]);
+      return score == null ? [] : [{ space, score }];
+    })
+    .sort((left, right) => left.score - right.score
+      || left.space.pathLabel.localeCompare(right.space.pathLabel, "zh-CN")
+      || left.space.id.localeCompare(right.space.id))
+    .map(({ space }) => space);
 
   if (matchedSpaces.length === 0) return { matchedSpaces: [], resources: [] };
 

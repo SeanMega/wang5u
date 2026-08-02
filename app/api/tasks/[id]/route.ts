@@ -6,31 +6,42 @@ import {
   TaskApplicationError,
 } from "@/lib/apply-observation";
 
-const editsSchema = z.object({
+const nullableDateEdit = (message: string) => z.union([
+  z.string().trim().refine((value) => !Number.isNaN(Date.parse(value)), message),
+  z.null(),
+]).optional();
+
+export const taskObservationEditsSchema = z.object({
+  action: z.enum(["create", "move", "adjust_quantity", "add_quantity", "consume_quantity", "set_expiry"]).optional(),
   resourceId: z.string().uuid().optional(),
   resourceName: z.string().trim().min(1).max(200).optional(),
+  brand: z.string().trim().min(1).max(120).nullable().optional(),
+  sizeLabel: z.string().trim().min(1).max(120).nullable().optional(),
   quantity: z.number().int().min(0).max(1_000_000).optional(),
   quantityDelta: z.number().int().min(1).max(1_000_000).optional(),
   unit: z.string().trim().min(1).max(20).optional(),
   targetSpaceId: z.string().uuid().nullable().optional(),
-  expiresAt: z.union([
-    z.string().trim().refine((value) => !Number.isNaN(Date.parse(value)), "无效的保质期"),
-    z.null(),
-  ]).optional(),
-  acquiredAt: z.union([
-    z.string().trim().refine((value) => !Number.isNaN(Date.parse(value)), "无效的购入日期"),
-    z.null(),
-  ]).optional(),
-  openedAt: z.union([
-    z.string().trim().refine((value) => !Number.isNaN(Date.parse(value)), "无效的开封日期"),
-    z.null(),
-  ]).optional(),
+  expiresAt: nullableDateEdit("无效的保质期"),
+  producedAt: nullableDateEdit("无效的生产日期"),
+  shelfLifeValue: z.number().int().min(1).max(10_000).nullable().optional(),
+  shelfLifeUnit: z.enum(["day", "month", "year"]).nullable().optional(),
+  storageCondition: z.string().trim().min(1).max(500).nullable().optional(),
+  openedShelfLifeDays: z.number().int().min(1).max(10_000).nullable().optional(),
+  rawDateText: z.string().trim().min(1).max(2_000).nullable().optional(),
+  dateSource: z.enum([
+    "explicit_expiry",
+    "produced_plus_shelf_life",
+    "ambiguous",
+    "none",
+  ]).nullable().optional(),
+  acquiredAt: nullableDateEdit("无效的购入日期"),
+  openedAt: nullableDateEdit("无效的开封日期"),
   batchLabel: z.string().trim().max(120).nullable().optional(),
 }).strict();
 
 const requestSchema = z.object({
   action: z.enum(["accept", "reject"]),
-  edits: editsSchema.optional(),
+  edits: taskObservationEditsSchema.optional(),
 }).strict();
 
 export async function PATCH(
